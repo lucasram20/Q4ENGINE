@@ -4,6 +4,7 @@
   <a href="https://github.com/lucasram20/QWEN4-35B"><img src="https://img.shields.io/badge/GitHub-lucasram20%2FQWEN4--35B-181717?style=for-the-badge&logo=github" alt="GitHub Repo"></a>
   <a href="https://huggingface.co/AtomicChat/Qwen4-35B-A3B-Uncensored-GGUF"><img src="https://img.shields.io/badge/🤗%20Hugging%20Face-Qwen4--35B--A3B%20AD--IQ3__S-FFD21E?style=for-the-badge" alt="Hugging Face Model"></a>
   <img src="https://img.shields.io/badge/Milestone%201-Tasks%201--4%20Complete-2EA44F?style=for-the-badge" alt="Milestone 1 Complete">
+  <a href="LICENSE"><img src="https://img.shields.io/badge/License-Apache--2.0-0969DA?style=for-the-badge&logo=apache&logoColor=white" alt="License: Apache-2.0"></a>
 </p>
 
 <p align="left">
@@ -112,6 +113,7 @@ Or run individual test binaries directly:
 QWEN4-35B/
 ├── .gitignore
 ├── CMakeLists.txt
+├── LICENSE
 ├── README.md
 ├── cmake/
 │   ├── task2.cmake                  # Task 2 sources & test_thread_pool target
@@ -141,3 +143,10 @@ QWEN4-35B/
     ├── test_gguf.cpp                # GGUF header parser & live AD-IQ3_S validation
     └── test_tokenizer.cpp           # BPE round-trip, Qwen4 rules & chat template tests
 ```
+
+---
+
+## 📄 License
+
+- **`q4engine`:** Licensed under the [Apache License, Version 2.0](LICENSE), matching the upstream **Qwen4-35B-A3B** license. See [LICENSE](LICENSE) for full terms and conditions.
+- **Third-Party Attribution (`src/core/iq_tables.h`):** The GGML quantization lookup tables (`kIQ3SGrid[512]` and `kIQ4NLValues[16]`) are sourced from GGML under the **MIT License** (`Copyright (c) 2023-2026 The ggml authors`).
