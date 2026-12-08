@@ -1,0 +1,29 @@
+# Build directories
+build/
+build*/
+out/
+
+# Large GGUF model weights and caches (never commit)
+models/*.gguf
+models/.cache/
+
+# Visual Studio / IDE artifacts
+.vs/
+*.user
+*.suo
+*.sln
+*.vcxproj*
+
+# Compiled binaries and objects
+*.exe
+*.obj
+*.o
+*.lib
+*.dll
+*.pdb
+*.ilk
+*.exp
+
+# Temporary test outputs
+*.tmp
+bad_magic.gguf
