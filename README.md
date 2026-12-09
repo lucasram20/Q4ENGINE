@@ -3,8 +3,8 @@
 <p align="left">
   <a href="https://github.com/lucasram20/Q4ENGINE"><img src="https://img.shields.io/badge/GitHub-lucasram20%2FQ4ENGINE-181717?style=for-the-badge&logo=github" alt="GitHub Repo"></a>
   <a href="https://github.com/lucasram20/Q4ENGINE/actions/workflows/ci.yml"><img src="https://github.com/lucasram20/Q4ENGINE/actions/workflows/ci.yml/badge.svg" alt="CI"></a>
-  <a href="https://huggingface.co/AtomicChat/Qwen4-35B-A3B-Uncensored-GGUF"><img src="https://img.shields.io/badge/🤗%20Hugging%20Face-Qwen4--35B--A3B%20AD--IQ3__S-FFD21E?style=for-the-badge" alt="Hugging Face Model"></a>
-  <img src="https://img.shields.io/badge/v1.1-14%2F14%20ctest%20%7C%2032%2F32%20MTP%20Parity-2EA44F?style=for-the-badge" alt="v1.1 Verified">
+  <a href="https://huggingface.co/AtomicChat/Qwen4-35B-A3B-Uncensored-GGUF"><img src="https://img.shields.io/badge/🤗%20Hugging%20Face-AD--IQ3__S%20%7C%20AD--IQ2__XS-FFD21E?style=for-the-badge" alt="Hugging Face Models"></a>
+  <img src="https://img.shields.io/badge/v1.2-15%2F15%20ctest%20%7C%203--Bit%20%26%202--Bit-2EA44F?style=for-the-badge" alt="v1.2 Verified">
   <a href="LICENSE"><img src="https://img.shields.io/badge/License-Apache--2.0-0969DA?style=for-the-badge&logo=apache&logoColor=white" alt="License: Apache-2.0"></a>
 </p>
 
@@ -16,9 +16,11 @@
   <img src="https://img.shields.io/badge/Build-CMake%203.24%2B%20%7C%20MSVC%202022-064F8C?style=flat-square&logo=cmake&logoColor=white" alt="CMake">
 </p>
 
-**`q4engine`** is a standalone, zero-dependency C++20 / CUDA / AVX-512 inference engine built from scratch to run **Qwen4-35B-A3B** (`qwen4exp` GGUF v3, [`AtomicChat/Qwen4-35B-A3B-Uncensored-GGUF`](https://huggingface.co/AtomicChat/Qwen4-35B-A3B-Uncensored-GGUF) `AD-IQ3_S`, 31.09 GB) on consumer **4 GB VRAM laptops** (RTX 3050 Ti / GTX 1650 class) + 16 GB DDR4 RAM + PCIe Gen4 NVMe without OOM crashes or Windows pagefile thrashing.
+**`q4engine`** is a standalone, zero-dependency C++20 / CUDA / AVX-512 inference engine built from scratch to run **Qwen4-35B-A3B** (`qwen4exp` GGUF v3, [`AtomicChat/Qwen4-35B-A3B-Uncensored-GGUF`](https://huggingface.co/AtomicChat/Qwen4-35B-A3B-Uncensored-GGUF) **`AD-IQ3_S`** 31.09 GB and **`AD-IQ2_XS`** 24.23 GB) on consumer laptops and desktops without OOM crashes or Windows pagefile thrashing.
 
-No PyTorch, no `llama.cpp`/`ggml` linkage, and no Boost — only standard C++20, CUDA Runtime (`cudart`), and Win32 APIs (`CreateFileW` overlapped unbuffered I/O, Winsock2, PSAPI).
+- **Broad NVIDIA GPU & Multi-VRAM Scaling:** `q4engine` supports **NVIDIA RTX 30, 40, and 50 series GPUs** (plus GTX 16-series / Turing) across varying VRAM sizes (**4 GB, 6 GB, 8 GB, 12 GB, 16 GB, 24 GB+**), automatically scaling Tier-1 VRAM hot-expert caching to whatever VRAM is available — while being specifically engineered and optimized for lower-end **4 GB–8 GB GPUs** (RTX 3050 / 3050 Ti / GTX 1650 class).
+- **High-VRAM & Custom Quantization Support:** On high-end NVIDIA RTX GPUs with large VRAM (**12 GB–32 GB+**), users can also bring or build their own higher-bit or custom `qwen4exp` GGUF quantizations (passed via `-m <path>`) using any of the **13 supported GGML types**: `F32`, `F16`, `BF16`, `Q4_0`, `Q8_0`, `Q4_K`, `Q5_K`, `Q6_K`, `IQ2_XS`, `IQ2_S`, `IQ3_XXS`, `IQ3_S`, and `IQ4_XS`.
+- **Zero External Framework Dependencies:** No PyTorch, no `llama.cpp`/`ggml` linkage, and no Boost — only standard C++20, CUDA Runtime (`cudart`), runtime-loaded NVML (`nvml.dll` via `LoadLibraryA` for GPU thermal guard, gracefully skipped when unavailable), and Win32 APIs (`CreateFileW` overlapped unbuffered I/O, Winsock2, PSAPI).
 
 ---
 
@@ -33,21 +35,30 @@ Instead of forcing 31.09 GB of weights into 4 GB VRAM or 16 GB RAM, `q4engine` p
 | **Embedded MTP Dense** (`blk.40` Attn, HC, Shared Exp, `nextn.*`) | `Q8_0`, `F32`, `BF16` | **0.055 GB** | **Tier 1 · GPU VRAM** | Resident (opt-out via `--no-mtp`) |
 | **KV Cache + DeltaNet State + QSA Indexer** (16K ctx) | `Q8_0`, `FP16`, `FP32` | **0.277 GB** | **Tier 1 · GPU VRAM** | Unified state + MTP checkpoint/rollback |
 | **GPU Scratch & Activation Buffers** | `FP32` / `FP16` | **~0.080 GB** | **Tier 1 · GPU VRAM** | Total fixed VRAM **~2.868 GB** (leaves ~0.3–0.9 GB hot cache) |
-| **Token Embeddings** (`token_embd.weight`) | `Q8_0` | **0.540 GB** | **Tier 2/3 · RAM / NVMe** | Single-row direct read / small LRU |
-| **Routed MoE Experts** (`blk.0..40`, 10,496 experts) | `IQ4_XS`, `IQ3_S`, `Q4_K`, `Q8_0` | **16.417 GB** | **Tier 1 + Tier 2 + Tier 3** | Split trunk/MTP pools, non-PLE zero-copy `mmap` + `PrefetchVirtualMemory` (or split `direct` arena), single-barrier 4×4 AVX-512F CPU MoE |
+| **Token Embeddings** (`token_embd.weight`) | `Q8_0` / `Q4_0` | **0.540 GB** (`0.286 GB` on `AD-IQ2_XS`) | **Tier 2/3 · RAM / NVMe** | Single-row direct read / small LRU |
+| **Routed MoE Experts** (`blk.0..40`, 10,496 experts) | `IQ4_XS`, `IQ3_S`, `IQ3_XXS`, `IQ2_S`, `IQ2_XS`, `Q4_K`, `Q8_0` | **16.417 GB** (`10.435 GB` on `AD-IQ2_XS`) | **Tier 1 + Tier 2 + Tier 3** | Split trunk/MTP pools, non-PLE zero-copy `mmap` + `PrefetchVirtualMemory` (or split `direct` arena), single-barrier 4×4 AVX-512F CPU MoE |
 | **PLE N-Gram Table** (`per_layer_token_embd.weight`) | `Q4_0` | **11.520 GB** | **Tier 3 · Gen4 NVMe Only** | 16 rows × 72 B (1.15 KB/tok) direct overlapped read + 64 MB row cache |
+
+> **2-Bit (`AD-IQ2_XS`, 24.23 GB) Advantage on 4 GB VRAM:** `AD-IQ2_XS` shrinks dense trunk weights to **1.523 GB** (`Q6_K`/`Q5_K`/`BF16`/`F32`), output head to **0.421 GB** (`Q6_K`/`F32`), MTP dense to **0.034 GB** (`Q4_K`), token embeddings to **0.286 GB** (`Q4_0`), and routed experts to **10.435 GB** (`IQ2_XS`/`IQ2_S`/`IQ3_XXS` @ **1.02 MiB/trunk slot** vs `1.62 MiB` on `AD-IQ3_S`). With `--profile fast-2bit` (`--ctx 8192`), this leaves headroom for **600 Tier-1 VRAM hot trunk experts** (`995` with `--lm-head-cpu`) and keeps all `9.98 GB` trunk experts warm in RAM (`0.0%` NVMe expert stalls).
 
 ---
 
 ## 📊 Live RTX 3050 Ti Benchmarks (`--bench 512,128`)
 
-Measured directly with `q4engine.exe` on **NVIDIA GeForce RTX 3050 Ti Laptop (4,096 MiB VRAM, WDDM)** + **Intel Core i7-11800H (8C/16T AVX-512F / VNNI)** + **16 GB DDR4-3200** + **PCIe Gen4 NVMe** running `Qwen4-35B-A3B-Uncensored-AD-IQ3_S.gguf` (`--mtp`, `--draft-k 2`, greedy `--temp 0`, 0 CUDA OOMs, coherent output across all runs):
+Measured directly with `q4engine.exe` on **NVIDIA GeForce RTX 3050 Ti Laptop (4,096 MiB VRAM, WDDM)** + **Intel Core i7-11800H (8C/16T AVX-512F / VNNI)** + **16 GB DDR4-3200** + **PCIe Gen4 NVMe** (greedy `--temp 0`, live NVML GPU thermal telemetry, 0 CUDA OOMs, coherent output across all runs).
 
-```powershell
-.\build\Release\q4engine.exe -m G:\Qwen4-35B\models\Qwen4-35B-A3B-Uncensored-AD-IQ3_S.gguf --bench 512,128
-```
+### v1.2: 3-Bit (`AD-IQ3_S`) vs 2-Bit (`AD-IQ2_XS`) Comparison (`--bench 512,128`)
 
-### v1.0 vs v1.1 Performance Comparison (`--bench 512,128`)
+| Profile / Command | Quality (Top-1 / Mean KL vs BF16) | Model Size | Prefill (512 tok) | Decode (128 tok) | MTP `blk.40` | Expert Tiers (VRAM / RAM / NVMe) | Peak VRAM (min free) | Peak RAM WS (`private`) | GPU Temp (start → peak) |
+|---|---|---:|---|---|---|---|---|---|---|
+| **`--profile quality-3bit`** (`AD-IQ3_S`, `direct`, `ctx=16384`, `6T`, `draft_k=2`) | **86.548%** / **0.1394** (`1/20` EN, `0/20` XSTest) | 31.09 GB | `30546.19 ms` (**16.76 tok/s**) | `22922.17 ms` (**5.58 tok/s**) | `69.2%` (`74/107`, `2.37 tok/step`) | `0.0%` / `76.1%` / `23.9%` | `4055.98 MiB` (`39.52 MiB`) | `5975.99 MiB` (`9056.86 MiB`) | `62°C → 65°C` (`23.5W`, `0` pauses) |
+| **`--profile fast-2bit`** (`AD-IQ2_XS`, `mmap`, `ctx=8192`, `6T`, `draft_k=1`) | **79.756%** / **0.3376** (`0/20` EN, `0/20` XSTest) | 24.23 GB | `24367.33 ms` (**21.01 tok/s**, **1.25×**) | `16709.62 ms` (**7.66 tok/s** warm; **8.59 tok/s** cool, **1.37×**) | `85.5%` (`59/69`, `1.86 tok/step`) | `28.1%` (`600` slots) / `71.9%` / `0.0%` | `4042.92 MiB` (`52.58 MiB`) | `7088.32 MiB` (`3185.15 MiB`) | `63°C → 69°C` (`31.9W`, `0` pauses) |
+| **`--profile fast-2bit --threads 8 --max-gpu-temp 0`** (`AD-IQ2_XS`, uncapped `8T`) | **79.756%** / **0.3376** | 24.23 GB | `24676.43 ms` (**20.75 tok/s**) | `16283.09 ms` (**7.86 tok/s** warm; **8.91 tok/s** cool) | `85.5%` (`59/69`, `1.86 tok/step`) | `28.1%` (`600` slots) / `71.9%` / `0.0%` | `4015.79 MiB` (`79.71 MiB`) | `7707.79 MiB` (`3187.09 MiB`) | `64°C → 69°C` (`29.0W`, `0` pauses) |
+| **`--profile fast-2bit --lm-head-cpu`** (`AD-IQ2_XS`, `6T`, `995` VRAM slots) | **79.756%** / **0.3376** | 24.23 GB | `26456.23 ms` (**19.35 tok/s**) | `17453.63 ms` (**7.33 tok/s**) | `82.9%` (`58/70`, `1.83 tok/step`) | `32.7%` (`995` slots) / `67.3%` / `0.0%` | `4054.47 MiB` (`41.03 MiB`) | `8049.43 MiB` (`3585.67 MiB`) | `65°C → 69°C` (`25.7W`, `0` pauses) |
+
+> **Notes:** Quality metrics (`Top-1` agreement, `Mean KL` vs Qwen BF16, and refusal counts) are from the [`AtomicChat/Qwen4-35B-A3B-Uncensored-GGUF`](https://huggingface.co/AtomicChat/Qwen4-35B-A3B-Uncensored-GGUF) evaluation card. In `fast-2bit`, defaulting `--draft-k 1` achieves **85.5% MTP acceptance** (`+25%` decode throughput vs `draft_k=2` at `61.4%`), and the 6-thread + `400`-spin `ThreadPool` + `384 MiB` WDDM reserve keep peak GPU temperature at **65–69°C** without hitting thermal throttling.
+
+### v1.0 vs v1.1 Performance Comparison (`AD-IQ3_S`, `--bench 512,128`)
 
 | Configuration | Prefill (512 tok) | Decode (128 tok) | MTP `blk.40` | Expert Tiers (VRAM / RAM / NVMe) | `MOE_CPU` Stage | Peak VRAM (min free) | Peak RAM WS (`private`) |
 |---|---|---|---|---|---|---|---|
@@ -87,26 +98,41 @@ git clone https://github.com/lucasram20/Q4ENGINE.git
 cd Q4ENGINE
 ```
 
-### 2. Download the GGUF Model
+### 2. Download the GGUF Models
+Choose **`AD-IQ2_XS`** (24.23 GB — fastest 2-bit preset, recommended for 16 GB RAM + 4 GB VRAM laptops) and/or **`AD-IQ3_S`** (31.09 GB — higher 3-bit quality):
 ```powershell
-hf download AtomicChat/Qwen4-35B-A3B-Uncensored-GGUF Qwen4-35B-A3B-Uncensored-AD-IQ3_S.gguf --local-dir models
+# 2-Bit Fast (24.23 GB) — used by `--profile fast-2bit`
+hf download AtomicChat/Qwen4-35B-A3B-Uncensored-GGUF Qwen4-35B-A3B-Uncensored-AD-IQ2_XS.gguf --revision ee8ecdc2c786205fc3e46bb1ed9057225c36febf --local-dir models
+
+# 3-Bit Quality (31.09 GB) — used by `--profile quality-3bit`
+hf download AtomicChat/Qwen4-35B-A3B-Uncensored-GGUF Qwen4-35B-A3B-Uncensored-AD-IQ3_S.gguf --revision ee8ecdc2c786205fc3e46bb1ed9057225c36febf --local-dir models
 ```
-> **Note:** Unit tests automatically fall back to synthetic coverage when `G:\Qwen4-35B\models\Qwen4-35B-A3B-Uncensored-AD-IQ3_S.gguf` is absent.
+> **Notes:**
+> - Pinning `--revision ee8ecdc2c786205fc3e46bb1ed9057225c36febf` downloads the unified single-file GGUF v3 directly (newer commits on HF `main` split models into `-00001-of-00002` / `-00002-of-00002` shards).
+> - Unit tests automatically fall back to synthetic coverage when the `.gguf` files are absent.
 
 ### 3. Configure & Build (Release)
-Pick the CUDA architecture matching your GPU (`75` for GTX 1650 / Turing, `86` for RTX 3050 Ti / RTX 30-series Ampere, `89` for RTX 40-series Ada):
+`q4engine` supports **NVIDIA RTX 30, 40, and 50 series GPUs** (plus GTX 16-series / Turing) across varying VRAM sizes (**4 GB, 6 GB, 8 GB, 12 GB, 16 GB, 24 GB+**), automatically scaling Tier-1 VRAM hot-expert caching to whatever VRAM is available — while being specifically engineered and optimized for lower-end **4 GB–8 GB GPUs** (RTX 3050 / 3050 Ti / GTX 1650 class). On high-end RTX GPUs with large VRAM (**12 GB–32 GB+**), you can also bring or build higher-bit/custom `qwen4exp` GGUF quantizations via `-m <path>` using any of the 13 supported GGML types (`F32`, `F16`, `BF16`, `Q4_0`, `Q8_0`, `Q4_K`, `Q5_K`, `Q6_K`, `IQ2_XS`, `IQ2_S`, `IQ3_XXS`, `IQ3_S`, `IQ4_XS`).
+
+Pick the `-DCMAKE_CUDA_ARCHITECTURES` target matching your GPU:
+- `75` — GTX 16-series / Turing (e.g., GTX 1650 / 1660)
+- `86` — RTX 30-series / Ampere (e.g., RTX 3050 / 3050 Ti / 3060 / 3080 / 3090, default)
+- `89` — RTX 40-series / Ada (e.g., RTX 4050 / 4060 / 4070 / 4080 / 4090)
+- `120` — RTX 50-series / Blackwell (e.g., RTX 5070 / 5080 / 5090)
+
 ```powershell
-# RTX 30-series (sm_86, default in CMakeLists.txt)
+# RTX 30-series / Ampere (sm_86, default in CMakeLists.txt)
 cmake -B build -G "Visual Studio 17 2022" -A x64 -DCMAKE_CUDA_ARCHITECTURES=86
 
-# GTX 1650 (sm_75) / RTX 40-series (sm_89):
-# cmake -B build -G "Visual Studio 17 2022" -A x64 -DCMAKE_CUDA_ARCHITECTURES=75
-# cmake -B build -G "Visual Studio 17 2022" -A x64 -DCMAKE_CUDA_ARCHITECTURES=89
+# Other GPU generations:
+# cmake -B build -G "Visual Studio 17 2022" -A x64 -DCMAKE_CUDA_ARCHITECTURES=75   # GTX 16-series / Turing
+# cmake -B build -G "Visual Studio 17 2022" -A x64 -DCMAKE_CUDA_ARCHITECTURES=89   # RTX 40-series / Ada
+# cmake -B build -G "Visual Studio 17 2022" -A x64 -DCMAKE_CUDA_ARCHITECTURES=120  # RTX 50-series / Blackwell
 
 cmake --build build --config Release
 ```
 
-### 4. Run the Full Test Suite (14/14)
+### 4. Run the Full Test Suite (15/15)
 ```powershell
 ctest --test-dir build -C Release --output-on-failure
 ```
@@ -115,19 +141,32 @@ ctest --test-dir build -C Release --output-on-failure
 
 ## 🚀 Usage (`q4engine.exe`)
 
+### Profiles & Thermal Guard (`--profile`, `--max-gpu-temp`)
+
+v1.2 adds two built-in hardware presets (`--profile`) plus live NVML GPU temperature telemetry and cooling pacing (`--max-gpu-temp`, default `78°C`, `0` = monitor only). Explicit CLI flags **always override** profile defaults in any order:
+
+| Profile | Aliases | Model | Expert I/O | `--ctx` | `--vram-reserve` | `--threads` | `--draft-k` | `--max-gpu-temp` |
+|---|---|---|---|---:|---:|---:|---:|---:|
+| **`fast-2bit`** | `2bit`, `fast` | `models\Qwen4-35B-A3B-Uncensored-AD-IQ2_XS.gguf` | `mmap` | `8192` | `384` | `6` | `1` | `78` |
+| **`quality-3bit`** | `3bit`, `quality` | `models\Qwen4-35B-A3B-Uncensored-AD-IQ3_S.gguf` | `direct` | `16384` | `384` | `6` | `2` | `78` |
+
+When GPU temperature reaches `--max-gpu-temp` (`78°C` by default), `ThermalGuard` inserts an `8 ms` cooling pause between decode steps (`20 ms` at `>= limit + 3°C`) and reports `GPU Temp: start=XX°C, peak=YY°C, end=ZZ°C (power=PP.PW, pauses=N, cool=X.Xms)` in `--bench` and interactive `/stats`.
+
 ### CLI Options
 | Flag | Default | Description |
 |---|---|---|
+| `--profile <name>` | — | Quant & thermal preset (`fast-2bit` / `2bit` / `fast` or `quality-3bit` / `3bit` / `quality`); explicit flags override |
 | `-m, --model <path>` | `models\Qwen4-35B-A3B-Uncensored-AD-IQ3_S.gguf` | Path to `qwen4exp` GGUF v3 file |
 | `--ctx <int>` | `16384` | Maximum context length |
 | `--ram-budget <MB>` | `0` (auto) | Tier-2 expert RAM arena cap in MiB (`0` = `min(10240, avail - 2048)`) |
 | `--vram-reserve <MB>` | `256` | Free VRAM headroom reserved for Windows WDDM |
 | `--threads <int>` | `8` | CPU thread pool worker count |
 | `--expert-io <mmap|direct>` | `mmap` | Routed expert I/O mode (`mmap` = zero-copy non-PLE view + `PrefetchVirtualMemory`; `direct` = split Tier-2 RAM arena + NVMe; 11.52 GB PLE always direct NVMe) |
-| `--lm-head-cpu` | off | Place 540 MiB `output.weight` on CPU via VNNI `Q8_K` to free VRAM for hot trunk experts |
-| `--cpu-vnni` | off | Opt-in experimental VNNI `Q8_K` quantization for CPU MoE (default uses FP32 4×4 AVX-512F for `32/32` bit-exact MTP parity) |
+| `--lm-head-cpu` | off | Place `output.weight` (`540 MiB` on `AD-IQ3_S`, `401 MiB` on `AD-IQ2_XS`) on CPU via VNNI `Q8_K` to free VRAM for hot trunk experts |
+| `--cpu-vnni` | off | Opt-in experimental VNNI `Q8_K` quantization for CPU MoE (default uses FP32 4×4 AVX-512F for bit-exact MTP parity) |
 | `--mtp` / `--no-mtp` | `--mtp` | Enable/disable `blk.40` MTP speculative decoding |
 | `--draft-k <int>` | `2` | MTP speculative draft length (`1..2`) |
+| `--max-gpu-temp <C>` | `78` | NVML GPU thermal pacing limit in °C (`0` = monitor only, no sleep pacing) |
 | `--temp <float>` | `0.6` | Sampling temperature (`0` for greedy; `--bench` defaults to `0.0` unless `--temp` is passed) |
 | `--top-k <int>` | `20` | Top-k truncation (`0` disables) |
 | `--top-p <float>` | `0.95` | Nucleus top-p cutoff |
@@ -147,20 +186,27 @@ ctest --test-dir build -C Release --output-on-failure
 
 ### Interactive Chat & One-Shot Modes
 ```powershell
-# Interactive streaming chat REPL (supports /clear, /stats, /quit)
-.\build\Release\q4engine.exe -m models\Qwen4-35B-A3B-Uncensored-AD-IQ3_S.gguf -i
+# Interactive streaming chat REPL with fast 2-bit profile (supports /clear, /stats, /quit)
+.\build\Release\q4engine.exe --profile fast-2bit -i
+
+# Interactive chat with 3-bit quality profile
+.\build\Release\q4engine.exe --profile quality-3bit -i
+
+# Override profile settings (explicit flags always win)
+.\build\Release\q4engine.exe --profile fast-2bit --threads 8 --max-gpu-temp 0 --bench 512,128
 
 # One-shot prompt (greedy, thinking disabled)
-.\build\Release\q4engine.exe -m models\Qwen4-35B-A3B-Uncensored-AD-IQ3_S.gguf --no-thinking --temp 0 --max-tokens 256 --prompt "Write a C++ function to reverse a string."
+.\build\Release\q4engine.exe --profile fast-2bit --no-thinking --temp 0 --max-tokens 256 --prompt "Write a C++ function to reverse a string."
 
-# Benchmark profiler
-.\build\Release\q4engine.exe -m models\Qwen4-35B-A3B-Uncensored-AD-IQ3_S.gguf --bench 512,128
+# Benchmark profiler (3-bit quality vs 2-bit fast)
+.\build\Release\q4engine.exe --profile quality-3bit --bench 512,128
+.\build\Release\q4engine.exe --profile fast-2bit --bench 512,128
 ```
 
 ### OpenAI-Compatible Local HTTP/SSE Server
 Start the server:
 ```powershell
-.\build\Release\q4engine.exe -m models\Qwen4-35B-A3B-Uncensored-AD-IQ3_S.gguf --server --host 127.0.0.1 --port 8080
+.\build\Release\q4engine.exe --profile fast-2bit --server --host 127.0.0.1 --port 8080
 ```
 
 Available endpoints:
@@ -214,7 +260,7 @@ Q4ENGINE/
 ├── LICENSE
 ├── README.md
 ├── cmake/
-│   ├── task2.cmake                       # Task 2: ThreadPool & Profiler + test_thread_pool
+│   ├── task2.cmake                       # Task 2: ThreadPool, Profiler, ThermalGuard + test_thread_pool
 │   ├── task3.cmake                       # Task 3: q4_gguf library + test_gguf
 │   ├── task4.cmake                       # Task 4: Tokenizer + test_tokenizer
 │   ├── task5.cmake                       # Task 5: q4_kernels_cpu (/arch:AVX512 scoped) + test_quant_cpu
@@ -226,7 +272,7 @@ Q4ENGINE/
 │   ├── task11.cmake                      # Task 11: q4_moe hybrid dispatcher + test_moe_hybrid
 │   ├── task12.cmake                      # Task 12: Qwen4Model trunk graph + test_forward_parity
 │   ├── task13.cmake                      # Task 13: Sampler & MtpDrafter + test_mtp_sampler
-│   └── task14.cmake                      # Task 14: q4_app, q4engine.exe + test_http_server
+│   └── task14.cmake                      # Task 14: q4_app, q4engine.exe, test_http_server & test_profiles_thermal
 ├── docs/
 │   └── superpowers/
 │       ├── specs/2026-12-08-q4engine-design.md
@@ -236,9 +282,10 @@ Q4ENGINE/
 ├── src/
 │   ├── core/
 │   │   ├── status.h                      # Structured q4::Status result type
-│   │   ├── types.h                       # GGMLType enum, packed quant structs, FP16/BF16 helpers
-│   │   ├── iq_tables.h                   # Canonical kIQ3SGrid[512] & kIQ4NLValues[16] tables
-│   │   ├── thread_pool.h / .cpp          # Spin-then-park parallel_for worker pool
+│   │   ├── types.h                       # GGMLType enum (13 types), packed quant structs, FP16/BF16 helpers
+│   │   ├── iq_tables.h                   # Canonical GGML IQ grids & signs (IQ2_XS, IQ2_S, IQ3_XXS, IQ3_S, IQ4_NL)
+│   │   ├── thread_pool.h / .cpp          # Spin-then-park parallel_for worker pool (400-iter spin)
+│   │   ├── thermal.h / .cpp              # Zero-dep runtime NVML GPU thermal monitor & cooling guard
 │   │   └── profiler.h / .cpp             # Thread-safe stage & Tier-1/2/3 hit-rate profiler
 │   ├── gguf/
 │   │   ├── gguf_reader.h / .cpp          # Header-only GGUF v3 parser (KV + tensor directory)
@@ -274,18 +321,19 @@ Q4ENGINE/
     ├── test_framework.h                  # Zero-dependency test macro runner
     ├── test_types.cpp                    # Quant block sizes, FP16/BF16 & IQ grid sanity tests
     ├── test_thread_pool.cpp              # ThreadPool stress/edge cases & Profiler tests
-    ├── test_gguf.cpp                     # GGUF header parser & live AD-IQ3_S validation
+    ├── test_gguf.cpp                     # GGUF header parser & live AD-IQ3_S / AD-IQ2_XS validation
     ├── test_tokenizer.cpp                # BPE round-trip, Qwen4 rules & chat template tests
-    ├── test_quant_cpu.cpp                # Scalar vs AVX-512F/AVX2 parity across all 8 formats
+    ├── test_quant_cpu.cpp                # Scalar vs AVX-512F/VNNI/AVX2 parity across all 13 formats
     ├── test_nvme_ple.cpp                 # Unbuffered NVMe parity & direct PLE cache/RAM tests
     ├── test_expert_cache.cpp             # MemoryPlan degradation & 3-tier LFU/LRU integrity tests
-    ├── test_quant_cuda.cu                # CPU golden vs CUDA sm_86 GEMV/prefill parity tests
+    ├── test_quant_cuda.cu                # CPU golden vs CUDA sm_86 GEMV/prefill parity (all 13 formats)
     ├── test_qwen4_ops.cu                 # HC, PLE, Gated DeltaNet & QSA sparse attention parity
     ├── test_kv_rollback.cpp              # GPU/host KvState MTP checkpoint & rollback tests
     ├── test_moe_hybrid.cpp               # Concurrent GPU/CPU 3-tier MoE & prefill dedup parity
     ├── test_forward_parity.cpp           # Live 40-layer forward coherence, VRAM & RAM gate
     ├── test_mtp_sampler.cpp              # Sampler tests & live 32/32 bit-exact greedy MTP parity
-    └── test_http_server.cpp              # JSON parser, ThinkStreamSplitter & Winsock2 SSE tests
+    ├── test_http_server.cpp              # JSON parser, ThinkStreamSplitter & Winsock2 SSE tests
+    └── test_profiles_thermal.cpp         # CLI preset override & NVML ThermalGuard curve tests
 ```
 
 ---
@@ -293,4 +341,4 @@ Q4ENGINE/
 ## 📄 License
 
 - **`q4engine`:** Licensed under the [Apache License, Version 2.0](LICENSE), matching the upstream **Qwen4-35B-A3B** license. See [LICENSE](LICENSE) for full terms and conditions.
-- **Third-Party Attribution (`src/core/iq_tables.h`):** The GGML quantization lookup tables (`kIQ3SGrid[512]` and `kIQ4NLValues[16]`) are sourced from GGML under the **MIT License** (`Copyright (c) 2023-2026 The ggml authors`).
+- **Third-Party Attribution (`src/core/iq_tables.h`):** The GGML quantization lookup tables (`kIQ4NLValues[16]`, `kSignsIQ2XS[128]`, `kIQ2XSGrid[512]`, `kIQ2SGrid[1024]`, `kIQ3XXSGrid[256]`, and `kIQ3SGrid[512]`) are sourced from GGML under the **MIT License** (`Copyright (c) 2023-2026 The ggml authors`).
