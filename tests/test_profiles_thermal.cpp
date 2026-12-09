@@ -362,6 +362,21 @@ Q4_TEST(cli_resolve_model_path_with_roots_precedence) {
     Q4_EXPECT_EQ(q4::resolve_model_path(rel), home_model.wstring());
 }
 
+Q4_TEST(cli_derive_model_id_uses_downloaded_name) {
+    Q4_EXPECT_EQ(
+        q4::derive_model_id(L"models\\Qwen4-35B-A3B-Uncensored-AD-IQ2_XS.gguf", "Qwen4-35B-A3B-Uncensored"),
+        std::string("Qwen4-35B-A3B-Uncensored-AD-IQ2_XS"));
+    Q4_EXPECT_EQ(
+        q4::derive_model_id(L"models/Qwen4-35B-A3B-Uncensored-AD-IQ3_S.gguf", ""),
+        std::string("Qwen4-35B-A3B-Uncensored-AD-IQ3_S"));
+    Q4_EXPECT_EQ(
+        q4::derive_model_id(L"", "Qwen4-35B-A3B-Uncensored"),
+        std::string("Qwen4-35B-A3B-Uncensored"));
+    Q4_EXPECT_EQ(
+        q4::derive_model_id(L"", ""),
+        std::string("Qwen4-35B-A3B-Uncensored"));
+}
+
 int main() {
     return q4test::run_all();
 }

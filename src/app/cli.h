@@ -61,6 +61,11 @@ std::wstring resolve_model_path_with_roots(const std::wstring& requested_path,
                                            const std::wstring& env_home,
                                            const std::wstring& exe_dir);
 
+/// Derives the displayed/served model ID from the loaded GGUF filename stem (e.g.
+/// "Qwen4-35B-A3B-Uncensored-AD-IQ2_XS"), falling back to GGUF general.name.
+std::string derive_model_id(const std::wstring& model_path,
+                            const std::string& gguf_general_name = {});
+
 /// Prints command-line usage and options to stdout.
 void print_cli_usage(const char* argv0);
 

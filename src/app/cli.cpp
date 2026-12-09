@@ -817,7 +817,11 @@ int run_interactive_mode(Qwen4Model& model, MtpDrafter& drafter, ThermalGuard& t
     params.presence_penalty = opts.presence_penalty;
     params.seed = opts.seed;
 
-    std::printf("q4engine interactive chat ready.\n");
+    const std::string active_model_id = derive_model_id(
+        model.model_path().empty() ? narrow_to_wide(opts.model_path) : model.model_path(),
+        model.gguf().get_str("general.name"));
+
+    std::printf("q4engine interactive chat ready — %s\n", active_model_id.c_str());
     std::printf("MemoryPlan: %s\n", model.memory_plan().summary.c_str());
     std::printf("MTP: %s (draft_k=%d) | Thinking: %s | GPU Temp Guard: %s\n",
                 (opts.enable_mtp && drafter.is_ready()) ? "ON" : "OFF",
@@ -936,10 +940,14 @@ int run_server_mode(Qwen4Model& model, MtpDrafter& drafter, ThermalGuard& therma
     g_stop_requested.store(false, std::memory_order_release);
     ::SetConsoleCtrlHandler(console_ctrl_handler, TRUE);
 
+    const std::string active_model_id = derive_model_id(
+        model.model_path().empty() ? narrow_to_wide(opts.model_path) : model.model_path(),
+        model.gguf().get_str("general.name"));
+
     HttpServer::Config scfg;
     scfg.host = opts.host;
     scfg.port = opts.port;
-    scfg.model_id = "qwen4-35b-a3b";
+    scfg.model_id = active_model_id;
     scfg.default_temp = opts.temp;
     scfg.default_top_p = opts.top_p;
     scfg.default_top_k = opts.top_k;
@@ -974,12 +982,7 @@ int run_server_mode(Qwen4Model& model, MtpDrafter& drafter, ThermalGuard& therma
             return std::isfinite(v) ? v : 0.0;
         };
 
-        std::string model_name = wide_to_narrow(
-            std::filesystem::path(model.model_path()).filename().wstring());
-        if (model_name.empty()) {
-            model_name = wide_to_narrow(
-                std::filesystem::path(narrow_to_wide(opts.model_path)).filename().wstring());
-        }
+        const std::string model_name = active_model_id;
         const std::string profile_name = opts.profile.empty() ? std::string("custom") : opts.profile;
         const char* expert_io_str = model.expert_cache().is_mmap_mode() ? "mmap" : "direct";
         const int ctx_val = model.kv_state().max_ctx();
@@ -1093,6 +1096,7 @@ int run_server_mode(Qwen4Model& model, MtpDrafter& drafter, ThermalGuard& therma
 
     std::printf("q4engine OpenAI server listening on http://%s:%u\n",
                 opts.host.c_str(), static_cast<unsigned int>(server.bound_port()));
+    std::printf("Model:      %s\n", active_model_id.c_str());
     std::printf("MemoryPlan: %s\n", model.memory_plan().summary.c_str());
     std::printf("Endpoints:\n");
     std::printf("  GET  /health\n");
@@ -1161,6 +1165,39 @@ std::wstring resolve_model_path(const std::wstring& requested_path) {
         requested_path,
         get_env_var_w(L"Q4ENGINE_HOME"),
         get_executable_dir_w());
+}
+
+std::string derive_model_id(const std::wstring& model_path,
+                            const std::string& gguf_general_name) {
+    auto trim = [](std::string s) -> std::string {
+        size_t b = 0;
+        while (b < s.size() && (s[b] == ' ' || s[b] == '\t' || s[b] == '\r' || s[b] == '\n')) {
+            ++b;
+        }
+        size_t e = s.size();
+        while (e > b && (s[e - 1] == ' ' || s[e - 1] == '\t' || s[e - 1] == '\r' || s[e - 1] == '\n')) {
+            --e;
+        }
+        return s.substr(b, e - b);
+    };
+
+    if (!model_path.empty()) {
+        std::filesystem::path p(model_path);
+        std::string stem = trim(wide_to_narrow(p.stem().wstring()));
+        if (!stem.empty()) {
+            return stem;
+        }
+        std::string fname = trim(wide_to_narrow(p.filename().wstring()));
+        if (!fname.empty()) {
+            return fname;
+        }
+    }
+
+    const std::string meta = trim(gguf_general_name);
+    if (!meta.empty()) {
+        return meta;
+    }
+    return "Qwen4-35B-A3B-Uncensored";
 }
 
 void print_cli_usage(const char* argv0) {

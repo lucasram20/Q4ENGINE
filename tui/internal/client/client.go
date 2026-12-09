@@ -58,6 +58,17 @@ type HealthResponse struct {
 	Model  string `json:"model"`
 }
 
+// ModelInfo describes one entry in GET /v1/models.
+type ModelInfo struct {
+	ID      string `json:"id"`
+	OwnedBy string `json:"owned_by,omitempty"`
+}
+
+type modelsListResponse struct {
+	Object string      `json:"object"`
+	Data   []ModelInfo `json:"data"`
+}
+
 // ServerStats represents GET /v1/stats output.
 // Missing fields from older server builds cleanly decode as zero values.
 type ServerStats struct {
@@ -165,6 +176,41 @@ func (c *Client) Health(ctx context.Context) (HealthResponse, error) {
 		}
 	}
 	return out, nil
+}
+
+// FetchModels calls GET /v1/models and returns the advertised model IDs.
+func (c *Client) FetchModels(ctx context.Context) ([]string, error) {
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, c.baseURL+"/v1/models", nil)
+	if err != nil {
+		return nil, fmt.Errorf("create models request: %w", err)
+	}
+	resp, err := c.controlHTTP.Do(req)
+	if err != nil {
+		return nil, err
+	}
+	defer resp.Body.Close()
+
+	body, err := io.ReadAll(io.LimitReader(resp.Body, 256*1024))
+	if err != nil {
+		return nil, fmt.Errorf("read models response: %w", err)
+	}
+	if resp.StatusCode != http.StatusOK {
+		return nil, fmt.Errorf("models returned HTTP %d: %s", resp.StatusCode, strings.TrimSpace(string(body)))
+	}
+	var list modelsListResponse
+	if len(bytes.TrimSpace(body)) == 0 {
+		return nil, nil
+	}
+	if err := json.Unmarshal(body, &list); err != nil {
+		return nil, fmt.Errorf("decode models JSON: %w", err)
+	}
+	ids := make([]string, 0, len(list.Data))
+	for _, m := range list.Data {
+		if id := strings.TrimSpace(m.ID); id != "" {
+			ids = append(ids, id)
+		}
+	}
+	return ids, nil
 }
 
 // FetchStats calls GET /v1/stats and decodes live telemetry.

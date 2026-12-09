@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"path/filepath"
 	"strings"
 	"time"
 	"unicode/utf8"
@@ -26,6 +27,7 @@ import (
 type ChatBackend interface {
 	StreamChat(ctx context.Context, messages []client.ChatMessage, opts client.ChatOptions) <-chan client.StreamChunk
 	FetchStats(ctx context.Context) (client.ServerStats, error)
+	FetchModels(ctx context.Context) ([]string, error)
 	Health(ctx context.Context) (client.HealthResponse, error)
 }
 
@@ -209,6 +211,10 @@ type statsCardMsg struct {
 
 type statsTickMsg struct{}
 
+type modelInfoMsg struct {
+	modelID string
+}
+
 var tempPresets = []int{0, 70, 74, 78, 82}
 
 // Model is the root Bubble Tea application model for q4.
@@ -221,6 +227,7 @@ type Model struct {
 	height        int
 	activeProfile string
 	activeModel   string
+	servedModel   string
 	baseURL       string
 	attached      bool
 
@@ -293,7 +300,7 @@ func NewModel(opts Options) *Model {
 	}
 
 	ta := textarea.New()
-	ta.Placeholder = "Ask Qwen4 anything... (Enter to send, /help for commands)"
+	ta.Placeholder = "Ask Qwen4-35B-A3B-Uncensored anything... (Enter to send, /help for commands)"
 	ta.ShowLineNumbers = false
 	ta.Prompt = ""
 	ta.CharLimit = 32768
@@ -355,6 +362,7 @@ func NewModel(opts Options) *Model {
 		m.activeModel = opts.ModelPath
 		m.view = ViewLoading
 		m.loadingTitle = formatLoadingTitle(norm, opts.ModelPath)
+		m.syncComposerPlaceholder()
 	default:
 		m.view = ViewLauncher
 		// Default cursor on fast-2bit, or quality-3bit if only 3-bit is installed.
@@ -405,7 +413,7 @@ func (m *Model) Init() tea.Cmd {
 	case ViewLoading:
 		return tea.Batch(m.spinner.Tick, m.beginStartBackend())
 	case ViewChat:
-		cmds := []tea.Cmd{textarea.Blink, m.fetchStatsCmd()}
+		cmds := []tea.Cmd{textarea.Blink, m.fetchModelInfoCmd(), m.fetchStatsCmd()}
 		if !m.opts.DisableTick {
 			cmds = append(cmds, scheduleStatsTick())
 		}
@@ -490,6 +498,24 @@ func waitStreamChunkCmd(seq int, ch <-chan client.StreamChunk) tea.Cmd {
 	return func() tea.Msg {
 		chunk, ok := <-ch
 		return streamChunkMsg{seq: seq, chunk: chunk, ok: ok}
+	}
+}
+
+func (m *Model) fetchModelInfoCmd() tea.Cmd {
+	cli := m.chatClient
+	if cli == nil {
+		return nil
+	}
+	return func() tea.Msg {
+		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+		defer cancel()
+		if models, err := cli.FetchModels(ctx); err == nil && len(models) > 0 {
+			return modelInfoMsg{modelID: strings.TrimSpace(models[0])}
+		}
+		if health, err := cli.Health(ctx); err == nil && strings.TrimSpace(health.Model) != "" {
+			return modelInfoMsg{modelID: strings.TrimSpace(health.Model)}
+		}
+		return modelInfoMsg{}
 	}
 }
 
@@ -588,11 +614,13 @@ func (m *Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		m.chatClient = m.newClientFn(m.baseURL)
 		m.attached = false
 		m.statsUnsupported = false
+		m.servedModel = ""
 		m.view = ViewChat
+		m.syncComposerPlaceholder()
 		m.composer.Focus()
 		m.recomputeLayout()
 		m.refreshViewport(true)
-		cmds := []tea.Cmd{textarea.Blink, m.fetchStatsCmd()}
+		cmds := []tea.Cmd{textarea.Blink, m.fetchModelInfoCmd(), m.fetchStatsCmd()}
 		if !m.opts.DisableTick {
 			cmds = append(cmds, scheduleStatsTick())
 		}
@@ -615,6 +643,16 @@ func (m *Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		}
 		return m, tea.Batch(cmds...)
 
+	case modelInfoMsg:
+		if id := cleanModelName(msg.modelID); id != "" {
+			m.servedModel = id
+			m.syncComposerPlaceholder()
+			if m.view == ViewChat {
+				m.refreshViewport(false)
+			}
+		}
+		return m, nil
+
 	case statsUpdateMsg:
 		if msg.err != nil {
 			if errors.Is(msg.err, client.ErrStatsUnsupported) {
@@ -624,6 +662,13 @@ func (m *Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		}
 		m.lastStats = msg.stats
 		m.hasStats = msg.stats.HasTelemetry()
+		if id := cleanModelName(msg.stats.Model); id != "" && m.servedModel == "" {
+			m.servedModel = id
+			m.syncComposerPlaceholder()
+			if m.view == ViewChat && len(m.entries) == 0 {
+				m.refreshViewport(false)
+			}
+		}
 		if m.attached && msg.stats.Profile != "" {
 			m.activeProfile = msg.stats.Profile
 		}
@@ -848,10 +893,12 @@ func (m *Model) launchSelectedProfile() (tea.Model, tea.Cmd) {
 	m.stopManagedBackend()
 	m.chatClient = nil
 	m.attached = false
+	m.servedModel = ""
 	m.hasStats = false
 	m.statsUnsupported = false
 	m.view = ViewLoading
 	m.loadingTitle = formatLoadingTitle(m.activeProfile, m.activeModel)
+	m.syncComposerPlaceholder()
 	return m, tea.Batch(m.spinner.Tick, m.beginStartBackend())
 }
 
@@ -1003,6 +1050,7 @@ func (m *Model) submitComposer() (tea.Model, tea.Cmd) {
 
 	think := m.enableThinking
 	ch := m.chatClient.StreamChat(ctx, history, client.ChatOptions{
+		Model:          m.servedModel,
 		EnableThinking: &think,
 	})
 	m.streamCh = ch
@@ -1259,7 +1307,7 @@ func (m *Model) renderWelcomeCard(wrapWidth int) string {
 		thinkState = "OFF"
 	}
 	lines := []string{
-		m.styles.SystemTitle.Render("Ready to chat with Qwen4-35B-A3B"),
+		m.styles.SystemTitle.Render("Ready to chat with " + m.displayModelName()),
 		m.styles.Muted.Render(fmt.Sprintf("Profile: %s  |  Thinking: %s  |  Server: %s", m.displayProfile(), thinkState, m.baseURL)),
 		"",
 		"Try asking anything, or use slash commands: /stats, /think, /profile, /clear, /help",
@@ -1275,7 +1323,7 @@ func (m *Model) renderChatEntry(e *chatEntry, wrapWidth int) string {
 
 	case entryAssistant:
 		var parts []string
-		header := m.styles.AssistantLabel.Render("Qwen4")
+		header := m.styles.AssistantLabel.Render(m.displayModelName())
 		if e.Streaming {
 			if e.InThinking {
 				header += "  " + m.spinner.View() + " " + m.styles.ThinkHeader.Render("thinking...")
@@ -1352,9 +1400,9 @@ func (m *Model) renderStatsCard(s *client.ServerStats, wrapWidth int) string {
 		return m.styles.SystemCard.Width(cardW).Render("No telemetry available yet.")
 	}
 
-	modelLabel := s.Model
+	modelLabel := cleanModelName(s.Model)
 	if modelLabel == "" {
-		modelLabel = m.displayProfile()
+		modelLabel = m.displayModelName()
 	}
 	profLabel := s.Profile
 	if profLabel == "" {
@@ -1401,14 +1449,61 @@ func nonEmptyOr(v, fallback string) string {
 	return v
 }
 
+func cleanModelName(raw string) string {
+	s := strings.TrimSpace(raw)
+	if s == "" {
+		return ""
+	}
+	lower := strings.ToLower(s)
+	// Strip local filesystem directory segments when raw looks like a file path
+	// (contains a backslash, drive colon, or ends with .gguf), while preserving
+	// remote model IDs such as "AtomicChat/Qwen4-35B-A3B-Uncensored".
+	if strings.HasSuffix(lower, ".gguf") || strings.Contains(s, `\`) || strings.HasPrefix(s, ".") || strings.HasPrefix(lower, "models/") {
+		// Normalize backslashes so filepath.Base works identically on all OSes.
+		norm := strings.ReplaceAll(s, `\`, "/")
+		s = filepath.Base(norm)
+		if strings.HasSuffix(strings.ToLower(s), ".gguf") {
+			s = s[:len(s)-len(".gguf")]
+		}
+	}
+	return strings.TrimSpace(s)
+}
+
+func (m *Model) displayModelName() string {
+	if id := cleanModelName(m.servedModel); id != "" {
+		return id
+	}
+	if id := cleanModelName(m.lastStats.Model); id != "" {
+		return id
+	}
+	if id := cleanModelName(m.activeModel); id != "" {
+		return id
+	}
+	switch backend.NormalizeProfile(m.activeProfile) {
+	case backend.ProfileFast2Bit:
+		return cleanModelName(backend.Fast2BitFilename)
+	case backend.ProfileQuality3Bit:
+		return cleanModelName(backend.Quality3BitFilename)
+	}
+	return "Qwen4-35B-A3B-Uncensored"
+}
+
+func (m *Model) syncComposerPlaceholder() {
+	m.composer.Placeholder = fmt.Sprintf("Ask %s... (Enter to send, /help for commands)", m.displayModelName())
+}
+
 func (m *Model) displayProfile() string {
 	prof := ""
 	if m.hasStats && m.lastStats.Profile != "" {
 		prof = m.lastStats.Profile
-	} else if m.activeProfile != "" {
+	} else if m.activeProfile != "" && m.activeProfile != "attached" {
 		prof = m.activeProfile
+	} else if m.servedModel != "" {
+		prof = m.servedModel
+	} else if m.attached {
+		prof = "attached"
 	} else {
-		prof = "qwen4"
+		prof = m.displayModelName()
 	}
 	if len([]rune(prof)) > 16 {
 		r := []rune(prof)
@@ -1436,7 +1531,16 @@ func (m *Model) renderHeaderBar() string {
 	}
 
 	brand := m.styles.Brand.Render("⚡ q4engine")
-	pill := m.styles.ProfilePill.Render(m.displayProfile())
+	pillText := m.displayProfile()
+	if m.view == ViewChat && m.width >= 112 {
+		modelName := m.displayModelName()
+		if len([]rune(modelName)) > 36 {
+			r := []rune(modelName)
+			modelName = string(r[:33]) + "..."
+		}
+		pillText = modelName
+	}
+	pill := m.styles.ProfilePill.Render(pillText)
 
 	gpuText := "GPU --°C"
 	gpuStyle := GPUTempStyle(0)

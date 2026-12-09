@@ -167,7 +167,10 @@ func TestStreamChatErrorHandling(t *testing.T) {
 func TestFetchStatsAndHealth(t *testing.T) {
 	mux := http.NewServeMux()
 	mux.HandleFunc("/health", func(w http.ResponseWriter, r *http.Request) {
-		_, _ = w.Write([]byte(`{"status":"ok","model":"qwen4-35b-a3b"}`))
+		_, _ = w.Write([]byte(`{"status":"ok","model":"Qwen4-35B-A3B-Uncensored-AD-IQ2_XS"}`))
+	})
+	mux.HandleFunc("/v1/models", func(w http.ResponseWriter, r *http.Request) {
+		_, _ = w.Write([]byte(`{"object":"list","data":[{"id":"Qwen4-35B-A3B-Uncensored-AD-IQ2_XS","object":"model","owned_by":"q4engine"}]}`))
 	})
 	mux.HandleFunc("/v1/stats", func(w http.ResponseWriter, r *http.Request) {
 		switch r.URL.Query().Get("mode") {
@@ -207,8 +210,16 @@ func TestFetchStatsAndHealth(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Health failed: %v", err)
 	}
-	if h.Status != "ok" || h.Model != "qwen4-35b-a3b" {
+	if h.Status != "ok" || h.Model != "Qwen4-35B-A3B-Uncensored-AD-IQ2_XS" {
 		t.Fatalf("unexpected health response: %#v", h)
+	}
+
+	models, err := c.FetchModels(context.Background())
+	if err != nil {
+		t.Fatalf("FetchModels failed: %v", err)
+	}
+	if len(models) != 1 || models[0] != "Qwen4-35B-A3B-Uncensored-AD-IQ2_XS" {
+		t.Fatalf("unexpected models response: %#v", models)
 	}
 
 	stats, err := c.FetchStats(context.Background())

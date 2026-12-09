@@ -13,6 +13,7 @@ import (
 )
 
 type fakeBackend struct {
+	models     []string
 	stats      client.ServerStats
 	statsErr   error
 	chunks     []client.StreamChunk
@@ -23,7 +24,21 @@ type fakeBackend struct {
 }
 
 func (f *fakeBackend) Health(ctx context.Context) (client.HealthResponse, error) {
-	return client.HealthResponse{Status: "ok", Model: "qwen4-35b-a3b"}, nil
+	model := "Qwen4-35B-A3B-Uncensored-AD-IQ2_XS"
+	if len(f.models) > 0 {
+		model = f.models[0]
+	}
+	return client.HealthResponse{Status: "ok", Model: model}, nil
+}
+
+func (f *fakeBackend) FetchModels(ctx context.Context) ([]string, error) {
+	if len(f.models) > 0 {
+		return append([]string(nil), f.models...), nil
+	}
+	if f.stats.Model != "" {
+		return []string{cleanModelName(f.stats.Model)}, nil
+	}
+	return []string{"Qwen4-35B-A3B-Uncensored-AD-IQ2_XS"}, nil
 }
 
 func (f *fakeBackend) FetchStats(ctx context.Context) (client.ServerStats, error) {
@@ -266,6 +281,7 @@ func TestChatSendStreamThinkingToggleAndSlashCommands(t *testing.T) {
 		AttachClient:   fb,
 		DisableTick:    true,
 	})
+	runCmdChain(m, m.Init())
 
 	// Resize to 80x24 then 180x50.
 	m.Update(tea.WindowSizeMsg{Width: 80, Height: 24})
@@ -308,6 +324,9 @@ func TestChatSendStreamThinkingToggleAndSlashCommands(t *testing.T) {
 	}
 
 	viewExpanded := m.View()
+	if !strings.Contains(viewExpanded, "Qwen4-35B-A3B-Uncensored-AD-IQ2_XS") {
+		t.Fatalf("expected real downloaded model name in assistant header:\n%s", viewExpanded)
+	}
 	if !strings.Contains(viewExpanded, "Step 1: check capital.") {
 		t.Fatalf("expected expanded reasoning in view:\n%s", viewExpanded)
 	}
@@ -487,5 +506,36 @@ func TestLoadingErrorReturnsToLauncher(t *testing.T) {
 	m.Update(tea.KeyMsg{Type: tea.KeyEnter})
 	if m.ViewState() != ViewLauncher {
 		t.Fatalf("expected Enter on failed loading view to return to ViewLauncher, got %v", m.ViewState())
+	}
+}
+
+func TestModelNameResolutionLocalAndRemote(t *testing.T) {
+	if got := cleanModelName(`models\Qwen4-35B-A3B-Uncensored-AD-IQ2_XS.gguf`); got != "Qwen4-35B-A3B-Uncensored-AD-IQ2_XS" {
+		t.Fatalf("unexpected local cleanModelName: %q", got)
+	}
+	if got := cleanModelName("AtomicChat/Qwen4-35B-A3B-Uncensored"); got != "AtomicChat/Qwen4-35B-A3B-Uncensored" {
+		t.Fatalf("expected remote repo-style model ID preserved, got %q", got)
+	}
+
+	fb := &fakeBackend{
+		models:   []string{"AtomicChat/Qwen4-35B-A3B-Uncensored"},
+		statsErr: client.ErrStatsUnsupported,
+		chunks:   []client.StreamChunk{{Kind: client.ContentDelta, Text: "Ready."}, {Kind: client.Done, FinishReason: "stop"}},
+	}
+	m := NewModel(Options{
+		StartMode:      StartAttachURL,
+		AttachURL:      "http://127.0.0.1:8080",
+		EnableThinking: false,
+		AttachClient:   fb,
+		DisableTick:    true,
+	})
+	runCmdChain(m, m.Init())
+	if !strings.Contains(m.View(), "AtomicChat/Qwen4-35B-A3B-Uncensored") {
+		t.Fatalf("expected remote model ID in welcome view:\n%s", m.View())
+	}
+	m.composer.SetValue("ping")
+	_, _ = m.Update(tea.KeyMsg{Type: tea.KeyEnter})
+	if fb.lastOpts.Model != "AtomicChat/Qwen4-35B-A3B-Uncensored" {
+		t.Fatalf("expected StreamChat opts.Model to match served model ID, got %q", fb.lastOpts.Model)
 	}
 }
