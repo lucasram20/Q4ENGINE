@@ -3,7 +3,7 @@
 <p align="left">
   <a href="https://github.com/lucasram20/QWEN4-35B"><img src="https://img.shields.io/badge/GitHub-lucasram20%2FQWEN4--35B-181717?style=for-the-badge&logo=github" alt="GitHub Repo"></a>
   <a href="https://huggingface.co/AtomicChat/Qwen4-35B-A3B-Uncensored-GGUF"><img src="https://img.shields.io/badge/🤗%20Hugging%20Face-Qwen4--35B--A3B%20AD--IQ3__S-FFD21E?style=for-the-badge" alt="Hugging Face Model"></a>
-  <img src="https://img.shields.io/badge/Milestone%201-Tasks%201--4%20Complete-2EA44F?style=for-the-badge" alt="Milestone 1 Complete">
+  <img src="https://img.shields.io/badge/Milestones%201--4-Tasks%201--14%20Complete%20(14%2F14%20ctest)-2EA44F?style=for-the-badge" alt="Milestones 1-4 Complete">
   <a href="LICENSE"><img src="https://img.shields.io/badge/License-Apache--2.0-0969DA?style=for-the-badge&logo=apache&logoColor=white" alt="License: Apache-2.0"></a>
 </p>
 
@@ -17,7 +17,7 @@
 
 **`q4engine`** is a standalone, zero-dependency C++20 / CUDA / AVX-512 inference engine built from scratch to run **Qwen4-35B-A3B** (`qwen4exp` GGUF v3, [`AtomicChat/Qwen4-35B-A3B-Uncensored-GGUF`](https://huggingface.co/AtomicChat/Qwen4-35B-A3B-Uncensored-GGUF) `AD-IQ3_S`, 31.09 GB) on consumer **4 GB VRAM laptops** (RTX 3050 Ti / GTX 1650 class) + 16 GB DDR4 RAM + PCIe Gen4 NVMe without OOM crashes or Windows pagefile thrashing.
 
-No PyTorch, no `llama.cpp`/`ggml` linkage, and no Boost — only standard C++20, CUDA Runtime (`cudart`), and Win32 APIs (`CreateFileW` overlapped I/O, Winsock2).
+No PyTorch, no `llama.cpp`/`ggml` linkage, and no Boost — only standard C++20, CUDA Runtime (`cudart`), and Win32 APIs (`CreateFileW` overlapped unbuffered I/O, Winsock2, PSAPI).
 
 ---
 
@@ -28,9 +28,9 @@ Instead of forcing 31.09 GB of weights into 4 GB VRAM or 16 GB RAM, `q4engine` p
 | Component | Quant Types | Size (`AD-IQ3_S`) | Residency Tier | Strategy |
 |---|---|---:|---|---|
 | **Dense Trunk** (`blk.0..39` GDN, Sparse Attn, HC, Routers, Shared Exp, `blk.1` PLE proj) | `Q8_0`, `F32`, `BF16` | **1.911 GB** | **Tier 1 · GPU VRAM** | Pinned resident in VRAM |
-| **Output LM Head** (`output.weight`, `output_hc_*`) | `Q8_0`, `F32` | **0.545 GB** | **Tier 1 · GPU VRAM** | Resident (CPU fallback if VRAM &lt; 2.9 GB) |
+| **Output LM Head** (`output.weight`, `output_hc_*`) | `Q8_0`, `F32` | **0.545 GB** | **Tier 1 · GPU VRAM** | Resident (streamed CPU fallback if VRAM &lt; 2.9 GB) |
 | **Embedded MTP Dense** (`blk.40` Attn, HC, Shared Exp, `nextn.*`) | `Q8_0`, `F32`, `BF16` | **0.055 GB** | **Tier 1 · GPU VRAM** | Resident (opt-out via `--no-mtp`) |
-| **KV Cache + DeltaNet State + QSA Indexer** (16K ctx) | `Q8_0`, `FP16`, `FP32` | **0.277 GB** | **Tier 1 · GPU VRAM** | Unified state + rollback snapshot |
+| **KV Cache + DeltaNet State + QSA Indexer** (16K ctx) | `Q8_0`, `FP16`, `FP32` | **0.277 GB** | **Tier 1 · GPU VRAM** | Unified state + MTP checkpoint/rollback |
 | **GPU Scratch & Activation Buffers** | `FP32` / `FP16` | **~0.080 GB** | **Tier 1 · GPU VRAM** | Total fixed VRAM **~2.868 GB** (leaves ~0.3–0.9 GB hot cache) |
 | **Token Embeddings** (`token_embd.weight`) | `Q8_0` | **0.540 GB** | **Tier 2/3 · RAM / NVMe** | Single-row direct read / small LRU |
 | **Routed MoE Experts** (`blk.0..40`, 10,496 experts) | `IQ4_XS`, `IQ3_S`, `Q4_K`, `Q8_0` | **16.417 GB** | **Tier 1 + Tier 2 + Tier 3** | Concurrent CUDA hot slots + capped AVX-512 RAM Arena + async NVMe |
@@ -38,20 +38,49 @@ Instead of forcing 31.09 GB of weights into 4 GB VRAM or 16 GB RAM, `q4engine` p
 
 ---
 
-## 📍 Current Status & Roadmap
+## 📊 Live RTX 3050 Ti Benchmarks (`--bench 512,128`)
 
-> **Note:** This repository is currently at **Milestone 1** (core libraries & unit/GGUF test executables). The full inference binary (`q4engine.exe`) is scheduled in upcoming Milestones (Tasks 5–14).
+Measured directly with `q4engine.exe` on **NVIDIA GeForce RTX 3050 Ti Laptop (4,096 MiB VRAM, WDDM)** + **Intel Core i7-11800H (8C/16T AVX-512F)** + **16 GB DDR4-3200** + **PCIe Gen4 NVMe** running `Qwen4-35B-A3B-Uncensored-AD-IQ3_S.gguf` (`--ctx 16384`, `--mtp`, `--draft-k 2`):
 
-### ✅ Milestone 1 — Core Foundation, GGUF Parser & Tokenizer (Complete)
-- **Task 1 — Build System, GGML Types & IQ Tables** (`CMakeLists.txt`, `src/core/status.h`, `types.h`, `iq_tables.h`): Exact packed block layouts (`Q4_0` 18B, `Q8_0` 34B, `Q4_K` 144B, `IQ3_S` 110B, `IQ4_XS` 136B), FP16/BF16 conversion, and canonical `kIQ3SGrid[512]` & `kIQ4NLValues[16]` tables (`test_types`).
-- **Task 2 — Low-Latency ThreadPool & Profiler** (`src/core/thread_pool.*`, `profiler.*`): Spin-then-park (`_mm_pause()` + `std::condition_variable`) CPU worker pool with calling-thread participation and atomic per-stage/per-tier profiler (`test_thread_pool`).
-- **Task 3 — Zero-Copy GGUF v3 Parser & `qwen4exp` Validator** (`src/gguf/gguf_reader.*`, `qwen4_config.*`): Header-only buffered GGUF v3 parser (never maps/reads the 31 GB payload) and strict `qwen4exp` hyperparameter/tensor validator verified on all 912 tensors and 66 KVs of live `AD-IQ3_S.gguf` (`test_gguf`).
-- **Task 4 — Qwen4 GPT-2 BPE Tokenizer & Chat Formatter** (`src/gguf/tokenizer.*`): Byte-level GPT-2 BPE, `qwen4` pre-tokenizer (single-digit splitting, contractions, UTF-8 runs), atomic special tokens (`<|im_start|>`, `<|im_end|>`, `<think>`, `</think>`), and ChatML/thinking formatter verified against the live 248,320-token vocabulary (`test_tokenizer`).
+```text
+.\build\Release\q4engine.exe -m G:\Qwen4-35B\models\Qwen4-35B-A3B-Uncensored-AD-IQ3_S.gguf --bench 512,128
+```
 
-### 🔜 Upcoming Milestones (Tasks 5–14)
-- **Tasks 5–7:** Scalar golden & AVX-512F/AVX2 quantized GEMV/SwiGLU kernels, Win32 Overlapped unbuffered `NvmeStore` + `PleCache`, and live VRAM/RAM budget prober + 3-tier `ExpertCache`.
-- **Tasks 8–11:** CUDA `sm_86` quantized kernels, Hyper-Connections / PLE / Gated DeltaNet / QSA Sparse Attention operators, `KvState` checkpoint/rollback, and concurrent GPU/CPU MoE dispatcher.
-- **Tasks 12–14:** 40-layer trunk forward pass (`Qwen4Model`), `blk.40` MTP speculative decoder (`MtpDrafter`), interactive CLI, `--bench` profiler, and Winsock2 OpenAI-compatible SSE HTTP server (`q4engine.exe`).
+| Metric | Measured Result |
+|---|---|
+| **MemoryPlan** | `VRAM free=3295.7/4095.5 MiB (reserve=256.0 MiB): fixed=2859.9 MiB, hot_experts=178.5 MiB (56 slots), RAM arena=2769.9 MiB (869 slots, avail=4820.9 MiB), lm_head=GPU, mtp=GPU, ctx=16384` |
+| **Prompt Prefill (512 tokens)** | `53146.87 ms` (**9.63 tok/s**) |
+| **Token Generation (128 tokens)** | `32763.55 ms` (**3.91 tok/s**) |
+| **MTP `blk.40` Speculation** | `steps=55`, `drafts=108`, `accepted=73` (**67.6% acceptance**, **2.33 avg tok/step**) |
+| **Expert Tier Breakdown (103,628 accesses)** | Tier-1 VRAM **0.5%** (`481`), Tier-2 RAM **22.3%** (`23,090`), Tier-3 NVMe **77.3%** (`80,057`) |
+| **Stage Breakdown (`84285.06 ms`)** | `PLE` `4.06 ms` (`0.0%`), `ROUTER` `7908.36 ms` (`9.4%`), `MOE_CPU` `73438.22 ms` (`87.1%`), `LM_HEAD` `675.80 ms` (`0.8%`), `MTP_DRAFT` `2258.63 ms` (`2.7%`) |
+| **Peak GPU VRAM** | **3792.38 MiB (`3.703 GiB`)** / `4095.50 MiB` total (`min free 303.12 MiB` — zero OOM under WDDM) |
+| **Peak Process RAM** | **2331.29 MiB (`2.277 GiB`)** Working Set (`current WS: 2305.26 MiB`, `private: 6034.62 MiB` — 11.52 GB PLE table stays 0% in RAM) |
+
+---
+
+## 📍 Implementation Status (Milestones 1–4 Complete — Tasks 1–14)
+
+All 14 tasks across Milestones 1–4 are complete, zero-warning on MSVC `/W4` + `nvcc`, and verified with **14/14 `ctest` PASS**:
+
+- **Milestone 1 (Tasks 1–4) — Core Foundation, GGUF Parser & Tokenizer:**
+  - **Task 1:** CMake build system, `q4::Status`, GGML packed structs (`F32`, `F16`, `BF16`, `Q4_0`, `Q8_0`, `Q4_K`, `IQ3_S`, `IQ4_XS`), `kIQ3SGrid[512]`, `kIQ4NLValues[16]` (`test_types`).
+  - **Task 2:** Spin-then-park `ThreadPool` (`_mm_pause()` + `std::condition_variable`) and atomic `Profiler` (`test_thread_pool`).
+  - **Task 3:** Header-only GGUF v3 reader (`GGUFReader`) and `qwen4exp` config validator across all 912 tensors (`test_gguf`).
+  - **Task 4:** GPT-2 byte-level BPE `Tokenizer` + Qwen4 ChatML / `<think>` template formatter (`test_tokenizer`).
+- **Milestone 2 (Tasks 5–7) — CPU Kernels, Unbuffered NVMe & 3-Tier Memory Manager:**
+  - **Task 5:** Scalar golden reference + runtime CPUID-dispatched AVX-512F/AVX2 fused GEMV & SwiGLU (`quant_cpu.*`, `quant_avx512.*`, `test_quant_cpu`).
+  - **Task 6:** Win32 `OVERLAPPED` `FILE_FLAG_NO_BUFFERING` `NvmeStore` and direct 72 B/row `PleCache` with 64 MB LRU (`test_nvme_ple`).
+  - **Task 7:** Live `cudaMemGetInfo` / `GlobalMemoryStatusEx` graceful-degradation `MemoryPlan` and 3-tier LFU/LRU `ExpertCache` (`test_expert_cache`).
+- **Milestone 3 (Tasks 8–11) — CUDA `sm_86` Operators, Unified State & Concurrent MoE:**
+  - **Task 8:** `CudaContext` (`<= 64 MiB` pinned mailbox cap) + Ampere `sm_86` quantized GEMV & tiled prefill kernels (`test_quant_cuda`).
+  - **Task 9:** CUDA kernels for Hyper-Connections, PLE signed-sqrt gate + dilated conv1d, Gated DeltaNet `32×128×128` recurrence, and QSA sparse attention over `Q8_0` KV (`test_qwen4_ops`).
+  - **Task 10:** Unified `KvState` (`Q8_0` KV + QSA indexer + DeltaNet + conv histories) with automatic GPU/host MTP snapshot & rollback (`test_kv_rollback`).
+  - **Task 11:** Concurrent GPU/CPU 3-tier MoE router, shared expert, Tier-1 VRAM runner, and batched AVX-512 CPU runner (`test_moe_hybrid`).
+- **Milestone 4 (Tasks 12–14) — Full Trunk Forward, `blk.40` MTP, CLI & OpenAI HTTP/SSE Server:**
+  - **Task 12:** 40-layer `Qwen4Model` trunk executor with async PLE overlap behind `blk.0`, chunked prefill (`<= 32`), and live `AD-IQ3_S.gguf` greedy coherence (`test_forward_parity`).
+  - **Task 13:** `Sampler` (temp, top-k, top-p, min-p, repeat/presence penalties) and `blk.40` `MtpDrafter` passing 32/32 bit-exact greedy parity (`test_mtp_sampler`).
+  - **Task 14:** `q4engine.exe` CLI, interactive streaming REPL, `--bench` profiler, and native Winsock2 OpenAI-compatible SSE server (`test_http_server`).
 
 📖 Full architecture and task breakdown:
 - [Design Specification](docs/superpowers/specs/2026-12-08-q4engine-design.md)
@@ -59,14 +88,14 @@ Instead of forcing 31.09 GB of weights into 4 GB VRAM or 16 GB RAM, `q4engine` p
 
 ---
 
-## 🛠️ How to Build & Run on Another PC
+## 🛠️ How to Build & Run
 
 ### Prerequisites
 - **OS:** Windows 10 / 11 x64
 - **Compiler:** Visual Studio 2022 (MSVC C++20 toolset)
-- **GPU Toolchain:** NVIDIA CUDA Toolkit 13+ (required by `CMakeLists.txt` via `find_package(CUDAToolkit)`)
+- **GPU Toolchain:** NVIDIA CUDA Toolkit 13+ (tested on CUDA 13.3)
 - **Build Tool:** CMake 3.24+
-- **Model Download (optional for live-model tests):** Hugging Face CLI (`hf`)
+- **Model Weights:** Hugging Face CLI (`hf`)
 
 ### 1. Clone the Repository
 ```powershell
@@ -74,35 +103,114 @@ git clone https://github.com/lucasram20/QWEN4-35B.git
 cd QWEN4-35B
 ```
 
-### 2. Download the GGUF Model (Optional for Milestone 1 Live Validation)
+### 2. Download the GGUF Model
 ```powershell
 hf download AtomicChat/Qwen4-35B-A3B-Uncensored-GGUF Qwen4-35B-A3B-Uncensored-AD-IQ3_S.gguf --local-dir models
 ```
-> **Note:** Milestone 1 unit tests (`test_types`, `test_thread_pool`, `test_gguf`, `test_tokenizer`) include full synthetic test coverage and pass even without the 31.09 GB `.gguf` file present. The live-GGUF checks inside `test_gguf` and `test_tokenizer` currently probe `G:\Qwen4-35B\models\Qwen4-35B-A3B-Uncensored-AD-IQ3_S.gguf` and skip cleanly if absent.
+> **Note:** Unit tests automatically fall back to synthetic coverage when `G:\Qwen4-35B\models\Qwen4-35B-A3B-Uncensored-AD-IQ3_S.gguf` is absent.
 
 ### 3. Configure & Build (Release)
 Pick the CUDA architecture matching your GPU (`75` for GTX 1650 / Turing, `86` for RTX 3050 Ti / RTX 30-series Ampere, `89` for RTX 40-series Ada):
 ```powershell
-# Example: RTX 30-series (sm_86, default in CMakeLists.txt)
+# RTX 30-series (sm_86, default in CMakeLists.txt)
 cmake -B build -G "Visual Studio 17 2022" -A x64 -DCMAKE_CUDA_ARCHITECTURES=86
 
-# Or for GTX 1650 (sm_75) / RTX 40-series (sm_89):
+# GTX 1650 (sm_75) / RTX 40-series (sm_89):
 # cmake -B build -G "Visual Studio 17 2022" -A x64 -DCMAKE_CUDA_ARCHITECTURES=75
 # cmake -B build -G "Visual Studio 17 2022" -A x64 -DCMAKE_CUDA_ARCHITECTURES=89
 
 cmake --build build --config Release
 ```
 
-### 4. Run the Test Suite
+### 4. Run the Full Test Suite (14/14)
 ```powershell
 ctest --test-dir build -C Release --output-on-failure
 ```
-Or run individual test binaries directly:
+
+---
+
+## 🚀 Usage (`q4engine.exe`)
+
+### CLI Options
+| Flag | Default | Description |
+|---|---|---|
+| `-m, --model <path>` | `models\Qwen4-35B-A3B-Uncensored-AD-IQ3_S.gguf` | Path to `qwen4exp` GGUF v3 file |
+| `--ctx <int>` | `16384` | Maximum context length |
+| `--ram-budget <MB>` | `0` (auto) | Tier-2 expert RAM arena cap in MiB (`0` = `min(10240, avail - 2048)`) |
+| `--vram-reserve <MB>` | `256` | Free VRAM headroom reserved for Windows WDDM |
+| `--threads <int>` | `8` | CPU thread pool worker count |
+| `--mtp` / `--no-mtp` | `--mtp` | Enable/disable `blk.40` MTP speculative decoding |
+| `--draft-k <int>` | `2` | MTP speculative draft length (`1..2`) |
+| `--temp <float>` | `0.6` | Sampling temperature (`0` for greedy; `--bench` defaults to `0.0` unless `--temp` is passed) |
+| `--top-k <int>` | `20` | Top-k truncation (`0` disables) |
+| `--top-p <float>` | `0.95` | Nucleus top-p cutoff |
+| `--min-p <float>` | `0.0` | Min-p probability cutoff |
+| `--repeat-penalty <float>` | `1.0` | Repetition penalty |
+| `--presence-penalty <float>` | `0.0` | Presence penalty |
+| `--seed <u64>` | `42` | Sampler PRNG seed |
+| `--max-tokens <int>` | `1024` | Maximum tokens to generate |
+| `--no-thinking` | off | Disable `<think>` reasoning block in prompt template |
+| `--prompt <text>` | — | Run one-shot generation and exit |
+| `-i, --interactive` | — | Interactive streaming chat REPL (`/clear`, `/stats`, `/quit`) |
+| `--bench <p,g>` | — | Benchmark prefill `p` tokens and generate `g` tokens (e.g., `--bench 512,128`) |
+| `--server` | — | Run native Winsock2 OpenAI-compatible HTTP/SSE server |
+| `--host <ip>` | `127.0.0.1` | HTTP bind IPv4 address |
+| `--port <int>` | `8080` | HTTP bind port |
+| `-h, --help` | — | Show help message and exit |
+
+### Interactive Chat & One-Shot Modes
 ```powershell
-.\build\Release\test_types.exe
-.\build\Release\test_thread_pool.exe
-.\build\Release\test_gguf.exe
-.\build\Release\test_tokenizer.exe
+# Interactive streaming chat REPL (supports /clear, /stats, /quit)
+.\build\Release\q4engine.exe -m models\Qwen4-35B-A3B-Uncensored-AD-IQ3_S.gguf -i
+
+# One-shot prompt (greedy, thinking disabled)
+.\build\Release\q4engine.exe -m models\Qwen4-35B-A3B-Uncensored-AD-IQ3_S.gguf --no-thinking --temp 0 --max-tokens 256 --prompt "Write a C++ function to reverse a string."
+
+# Benchmark profiler
+.\build\Release\q4engine.exe -m models\Qwen4-35B-A3B-Uncensored-AD-IQ3_S.gguf --bench 512,128
+```
+
+### OpenAI-Compatible Local HTTP/SSE Server
+Start the server:
+```powershell
+.\build\Release\q4engine.exe -m models\Qwen4-35B-A3B-Uncensored-AD-IQ3_S.gguf --server --host 127.0.0.1 --port 8080
+```
+
+Available endpoints:
+- `GET /health` -> `200 {"status":"ok","model":"qwen4-35b-a3b"}`
+- `GET /v1/models` -> `200` OpenAI models list (`"id":"qwen4-35b-a3b"`)
+- `POST /v1/chat/completions` -> OpenAI chat completions JSON (`stream: false`) or `text/event-stream` SSE (`stream: true`), automatically separating `<think>...</think>` into `reasoning_content` (or `delta.reasoning_content`) and final output into `content` (or `delta.content`).
+
+Example `curl` requests:
+```bash
+# Health check
+curl http://127.0.0.1:8080/health
+
+# List models
+curl http://127.0.0.1:8080/v1/models
+
+# Non-streaming chat completion (returns message.reasoning_content, message.content, and usage)
+curl -X POST http://127.0.0.1:8080/v1/chat/completions \
+  -H "Content-Type: application/json" \
+  -d '{
+    "model": "qwen4-35b-a3b",
+    "messages": [{"role": "user", "content": "What is the capital of France?"}],
+    "temperature": 0.0,
+    "max_tokens": 128,
+    "stream": false
+  }'
+
+# Streaming SSE chat completion (streams delta.reasoning_content and delta.content, ending with data: [DONE])
+curl -N -X POST http://127.0.0.1:8080/v1/chat/completions \
+  -H "Content-Type: application/json" \
+  -d '{
+    "model": "qwen4-35b-a3b",
+    "messages": [{"role": "user", "content": "Write a C++ binary search function."}],
+    "temperature": 0.6,
+    "top_p": 0.95,
+    "max_tokens": 256,
+    "stream": true
+  }'
 ```
 
 ---
@@ -116,32 +224,78 @@ QWEN4-35B/
 ├── LICENSE
 ├── README.md
 ├── cmake/
-│   ├── task2.cmake                  # Task 2 sources & test_thread_pool target
-│   ├── task3.cmake                  # q4_gguf library & test_gguf target
-│   └── task4.cmake                  # Tokenizer sources & test_tokenizer target
+│   ├── task2.cmake                       # Task 2: ThreadPool & Profiler + test_thread_pool
+│   ├── task3.cmake                       # Task 3: q4_gguf library + test_gguf
+│   ├── task4.cmake                       # Task 4: Tokenizer + test_tokenizer
+│   ├── task5.cmake                       # Task 5: q4_kernels_cpu (/arch:AVX512 scoped) + test_quant_cpu
+│   ├── task6.cmake                       # Task 6: q4_memory (NvmeStore, PleCache) + test_nvme_ple
+│   ├── task7.cmake                       # Task 7: vram_budget, ExpertCache + test_expert_cache
+│   ├── task8.cmake                       # Task 8: q4_kernels_cuda + test_quant_cuda
+│   ├── task9.cmake                       # Task 9: HC/PLE/DeltaNet/Attention CUDA ops + test_qwen4_ops
+│   ├── task10.cmake                      # Task 10: q4_model (KvState) + test_kv_rollback
+│   ├── task11.cmake                      # Task 11: q4_moe hybrid dispatcher + test_moe_hybrid
+│   ├── task12.cmake                      # Task 12: Qwen4Model trunk graph + test_forward_parity
+│   ├── task13.cmake                      # Task 13: Sampler & MtpDrafter + test_mtp_sampler
+│   └── task14.cmake                      # Task 14: q4_app, q4engine.exe + test_http_server
 ├── docs/
 │   └── superpowers/
 │       ├── specs/2026-12-08-q4engine-design.md
 │       └── plans/2026-12-08-q4engine-implementation.md
 ├── models/
-│   └── .gitkeep                     # Place downloaded *.gguf weights here (git-ignored)
+│   └── .gitkeep                          # Place downloaded *.gguf weights here (git-ignored)
 ├── src/
 │   ├── core/
-│   │   ├── status.h                 # Structured q4::Status result type
-│   │   ├── types.h                  # GGMLType enum, packed quant structs, FP16/BF16 helpers
-│   │   ├── iq_tables.h              # Canonical kIQ3SGrid[512] & kIQ4NLValues[16] tables
-│   │   ├── thread_pool.h / .cpp     # Spin-then-park parallel_for worker pool
-│   │   └── profiler.h / .cpp        # Thread-safe stage & Tier-1/2/3 hit-rate profiler
-│   └── gguf/
-│       ├── gguf_reader.h / .cpp     # Header-only GGUF v3 parser (KV + tensor directory)
-│       ├── qwen4_config.h / .cpp    # qwen4exp config & tensor layout validator
-│       └── tokenizer.h / .cpp       # GPT-2 BPE tokenizer & Qwen4 ChatML/<think> formatter
+│   │   ├── status.h                      # Structured q4::Status result type
+│   │   ├── types.h                       # GGMLType enum, packed quant structs, FP16/BF16 helpers
+│   │   ├── iq_tables.h                   # Canonical kIQ3SGrid[512] & kIQ4NLValues[16] tables
+│   │   ├── thread_pool.h / .cpp          # Spin-then-park parallel_for worker pool
+│   │   └── profiler.h / .cpp             # Thread-safe stage & Tier-1/2/3 hit-rate profiler
+│   ├── gguf/
+│   │   ├── gguf_reader.h / .cpp          # Header-only GGUF v3 parser (KV + tensor directory)
+│   │   ├── qwen4_config.h / .cpp         # qwen4exp config & tensor layout validator
+│   │   └── tokenizer.h / .cpp            # GPT-2 BPE tokenizer & Qwen4 ChatML/<think> formatter
+│   ├── memory/
+│   │   ├── nvme_store.h / .cpp           # Win32 Overlapped unbuffered async NVMe reader
+│   │   ├── ple_cache.h / .cpp            # Direct NVMe PLE n-gram gather + 64 MB LRU cache
+│   │   ├── vram_budget.h / .cpp          # Live VRAM/RAM prober & graceful degradation planner
+│   │   └── expert_cache.h / .cpp         # 3-Tier LFU/LRU Expert Cache (VRAM / RAM / NVMe)
+│   ├── kernels/
+│   │   ├── cpu/
+│   │   │   ├── quant_cpu.h / .cpp        # Scalar golden dequant/dot + CPUID SIMD dispatch
+│   │   │   ├── quant_avx512.h / .cpp     # AVX-512F 4-row unrolled GEMV & dual SwiGLU
+│   │   │   └── moe_cpu.h / .cpp          # Batched CPU routed expert runner over RAM arena
+│   │   └── cuda/
+│   │       ├── cuda_utils.cuh            # Q4_CUDA_CHECK & CudaContext (<= 64 MiB pinned mailbox)
+│   │       ├── quant_cuda.cuh / .cu      # sm_86 quantized GEMV & tiled chunked prefill kernels
+│   │       ├── hc_ple_cuda.cuh / .cu     # Hyper-Connections & PLE signed-sqrt dilated conv1d
+│   │       ├── deltanet_cuda.cuh / .cu   # Gated DeltaNet conv1d, L2 norm & 32x128x128 recurrence
+│   │       ├── attention_cuda.cuh / .cu  # NeoX RoPE, Q8_0 KV quant, QSA top-512 & gated GQA
+│   │       └── moe_cuda.cuh / .cu        # Top-8 router softmax, shared expert & VRAM experts
+│   ├── model/
+│   │   ├── kv_state.h / .cpp             # Unified Q8_0 KV, DeltaNet, QSA & PLE state w/ rollback
+│   │   ├── qwen4_graph.h / .cpp          # 40-layer Qwen4Model executor (chunked prefill & decode)
+│   │   ├── sampler.h / .cpp              # Greedy, temp, top-k, top-p, min-p & penalty sampler
+│   │   └── mtp_drafter.h / .cpp          # blk.40 MTP speculative drafter & rejection verifier
+│   └── app/
+│       ├── cli.h / .cpp                  # CLI parser, interactive REPL & --bench telemetry
+│       ├── http_server.h / .cpp          # Native Winsock2 HTTP/1.1 OpenAI SSE server & JSON
+│       └── main.cpp                      # q4engine.exe entrypoint
 └── tests/
-    ├── test_framework.h             # Zero-dependency test macro runner
-    ├── test_types.cpp               # Quant block sizes, FP16/BF16, IQ grid sanity tests
-    ├── test_thread_pool.cpp         # ThreadPool stress/edge cases & Profiler tests
-    ├── test_gguf.cpp                # GGUF header parser & live AD-IQ3_S validation
-    └── test_tokenizer.cpp           # BPE round-trip, Qwen4 rules & chat template tests
+    ├── test_framework.h                  # Zero-dependency test macro runner
+    ├── test_types.cpp                    # Quant block sizes, FP16/BF16 & IQ grid sanity tests
+    ├── test_thread_pool.cpp              # ThreadPool stress/edge cases & Profiler tests
+    ├── test_gguf.cpp                     # GGUF header parser & live AD-IQ3_S validation
+    ├── test_tokenizer.cpp                # BPE round-trip, Qwen4 rules & chat template tests
+    ├── test_quant_cpu.cpp                # Scalar vs AVX-512F/AVX2 parity across all 8 formats
+    ├── test_nvme_ple.cpp                 # Unbuffered NVMe parity & direct PLE cache/RAM tests
+    ├── test_expert_cache.cpp             # MemoryPlan degradation & 3-tier LFU/LRU integrity tests
+    ├── test_quant_cuda.cu                # CPU golden vs CUDA sm_86 GEMV/prefill parity tests
+    ├── test_qwen4_ops.cu                 # HC, PLE, Gated DeltaNet & QSA sparse attention parity
+    ├── test_kv_rollback.cpp              # GPU/host KvState MTP checkpoint & rollback tests
+    ├── test_moe_hybrid.cpp               # Concurrent GPU/CPU 3-tier MoE & prefill dedup parity
+    ├── test_forward_parity.cpp           # Live 40-layer forward coherence, VRAM & RAM gate
+    ├── test_mtp_sampler.cpp              # Sampler tests & live 32/32 bit-exact greedy MTP parity
+    └── test_http_server.cpp              # JSON parser, ThinkStreamSplitter & Winsock2 SSE tests
 ```
 
 ---
