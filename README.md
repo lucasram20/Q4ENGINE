@@ -260,12 +260,26 @@ When GPU temperature reaches `--max-gpu-temp` (`78°C` by default), `ThermalGuar
 | `-h, --help` | — | Show help message and exit |
 
 ### Interactive Chat & One-Shot Modes
-Once installed via `scripts\install.ps1`, run `q4engine` from **any directory** (or directly via `.\build\Release\q4engine.exe`):
-```powershell
-# Interactive streaming chat REPL with fast 2-bit profile (supports /clear, /stats, /quit)
-q4engine --profile fast-2bit -i
+Once installed via `scripts\install.ps1` (or `q4 setup`), run `q4` or `q4engine` from **any directory** (or directly via `.\build\Release\q4engine.exe`):
 
-# Interactive chat with 3-bit quality profile
+**Recommended: Charm Bracelet TUI (`q4`)**
+```powershell
+# Launch the interactive Profile Picker & Chat TUI
+q4
+
+# Jump directly into Chat TUI with the fast 2-bit or quality 3-bit profile
+q4 --profile fast-2bit
+q4 --profile quality-3bit
+
+# Benchmark profiler via q4 wrapper (3-bit quality vs 2-bit fast)
+q4 bench 512,128 --profile fast-2bit
+q4 bench 512,128 --profile quality-3bit
+```
+
+**Lightweight Plain-Text REPL Fallback & One-Shot Modes (`q4engine`)**
+```powershell
+# Plain-text interactive streaming REPL fallback (supports /clear, /stats, /quit)
+q4engine --profile fast-2bit -i
 q4engine --profile quality-3bit -i
 
 # Override profile settings (explicit flags always win)
@@ -274,14 +288,16 @@ q4engine --profile fast-2bit --threads 8 --max-gpu-temp 0 --bench 512,128
 # One-shot prompt (greedy, thinking disabled)
 q4engine --profile fast-2bit --no-thinking --temp 0 --max-tokens 256 --prompt "Write a C++ function to reverse a string."
 
-# Benchmark profiler (3-bit quality vs 2-bit fast)
+# Benchmark profiler directly via q4engine
 q4engine --profile quality-3bit --bench 512,128
 q4engine --profile fast-2bit --bench 512,128
 ```
 
 ### OpenAI-Compatible Local HTTP/SSE Server
-Start the server:
+Start the server (either via `q4 serve` or directly via `q4engine --server`):
 ```powershell
+q4 serve --profile fast-2bit --port 8080
+# or directly:
 q4engine --profile fast-2bit --server --host 127.0.0.1 --port 8080
 ```
 
