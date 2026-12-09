@@ -28,7 +28,7 @@ Verified directly from `AtomicChat/Qwen4-35B-A3B-Uncensored-GGUF` (`config.json`
 | --- | --- | --- | --- | --- | --- | --- |
 | **G4 — RTX PRO 6000** *(Best)* | **Blackwell (`sm_120`)** | **96 GB GDDR7** | **Basalt** (native) | ~6.4–10.0 CCU/hr | **~250–390 hrs** | `NVFP4` (~34.4 GB) or `MXFP8` (~61.9 GB) + DFlash 2 + **1M ctx** |
 | **H100** | Hopper (`sm_90`) | 80 GB HBM3 | **`llama-server` (CUDA 12.8)** | ~14.0–20.0 CCU/hr | ~125–175 hrs | **`Q8_0`** (38.2 GB in VRAM + 21.8 GB PLE in RAM) + Vision + **1M ctx** |
-| **A100 (40 GB)** | Ampere (`sm_80`) | 40 GB HBM2e | **`llama-server` (CUDA 12.8)** | ~9.6–12.0 CCU/hr | ~210–260 hrs | **`AD-Q4_K_M`** (24.5 GB in VRAM + 14.1 GB PLE in RAM) + Vision + **512K–1M ctx** |
+| **A100 (40 GB)** *(Widely Available)* | Ampere (`sm_80`) | 40 GB HBM2e | **`llama-server` (CUDA 12.8)** | ~9.6 CCU/hr | **~260 hrs** | **`AD-IQ4_XS`** (21.1 GiB in VRAM + 12.8 GB PLE in RAM, 0/20 refusals) + Vision + **full 1M ctx** |
 | **L4** *(Budget)* | Ada (`sm_89`) | 24 GB GDDR6 | **`llama-server` (CUDA 12.8)** | ~2.0–4.8 CCU/hr | ~520–1,250 hrs | **`AD-IQ3_S`** (19.6 GB in VRAM + 11.5 GB PLE in RAM) + **262K ctx** |
 
 ### NVFP4 vs. MXFP8 Pack Choices on G4 (96 GB)

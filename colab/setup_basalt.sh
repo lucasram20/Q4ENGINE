@@ -172,7 +172,7 @@ if [[ "$ENGINE_MODE" == "llama" ]]; then
     if (( GPU_VRAM_MIB >= 70000 )); then
       GGUF_QUANT="Q8_0"       # 38.23 GB weights 100% in H100/A100-80GB VRAM + 21.76 GB PLE in RAM -> ~40 GB left for 1M ctx
     elif (( GPU_VRAM_MIB >= 35000 )); then
-      GGUF_QUANT="AD-Q4_K_M"  # 24.50 GB weights 100% in A100-40GB VRAM + 14.08 GB PLE in RAM -> ~14 GB left for 512K-1M ctx
+      GGUF_QUANT="AD-IQ4_XS"  # 22.63 GB (21.1 GiB) weights 100% in A100-40GB VRAM + 12.80 GB PLE in RAM -> ~18.9 GiB left for full 1M q8_0 KV + Vision (0/20 refusals)
     else
       GGUF_QUANT="AD-IQ3_S"   # 19.57 GB weights in L4-24GB VRAM + 11.52 GB PLE in RAM
       if (( MAX_CONTEXT > 262144 )); then
@@ -277,7 +277,9 @@ PY
     -ctk "$KV_TYPE"
     -ctv "$KV_TYPE"
     --jinja
-    --temp 1.0
+    --reasoning auto
+    --reasoning-effort high
+    --temp 0.6
     --top-p 0.95
     --top-k 20
     --no-warmup
