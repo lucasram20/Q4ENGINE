@@ -1,0 +1,123 @@
+name: CI
+
+on:
+  push:
+    branches:
+      - main
+      - 'feat/**'
+  pull_request:
+    branches:
+      - main
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
+
+jobs:
+  build-and-test:
+    name: Windows MSVC + CUDA sm_86 Build & CPU Tests
+    runs-on: windows-2022
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7.0.1
+
+      - name: Repository hygiene guardrail (no .gguf or >5 MB files)
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $tracked = @(git -c core.quotePath=false ls-files)
+          if ($LASTEXITCODE -ne 0) {
+            throw "git ls-files failed with exit code $LASTEXITCODE"
+          }
+          $ggufFiles = @($tracked | Where-Object { $_ -match '\.gguf$' })
+          if ($ggufFiles.Count -gt 0) {
+            throw "Tracked .gguf files are forbidden: $($ggufFiles -join ', ')"
+          }
+          $oversized = @()
+          foreach ($path in $tracked) {
+            if (Test-Path -LiteralPath $path -PathType Leaf) {
+              $bytes = (Get-Item -LiteralPath $path).Length
+              if ($bytes -gt 5MB) {
+                $mb = [math]::Round($bytes / 1MB, 2)
+                $oversized += "$path ($mb MB)"
+              }
+            }
+          }
+          if ($oversized.Count -gt 0) {
+            throw "Tracked files > 5 MB are forbidden: $($oversized -join ', ')"
+          }
+          Write-Host "Repo hygiene OK ($($tracked.Count) tracked files, 0 .gguf, 0 files > 5 MB)."
+
+      - name: Install CUDA Toolkit 13.3.1 (network minimal sub-packages)
+        id: cuda-toolkit
+        uses: Jimver/cuda-toolkit@v0.2.36
+        with:
+          cuda: '13.3.1'
+          method: 'network'
+          sub-packages: '["nvcc", "nvvm", "crt", "cudart", "thrust", "visual_studio_integration"]'
+
+      - name: Ensure CUDA bin directories on PATH
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $cudaPath = $env:CUDA_PATH
+          if (-not $cudaPath) {
+            throw "CUDA_PATH is not set after Jimver/cuda-toolkit"
+          }
+          foreach ($sub in @('bin', 'bin\x64')) {
+            $dir = Join-Path $cudaPath $sub
+            if (Test-Path -LiteralPath $dir -PathType Container) {
+              Add-Content -Path $env:GITHUB_PATH -Value $dir
+              Write-Host "Added to GITHUB_PATH: $dir"
+            }
+          }
+          $cudartDlls = @(Get-ChildItem -Path $cudaPath -Filter 'cudart64_*.dll' -Recurse -ErrorAction SilentlyContinue)
+          if ($cudartDlls.Count -eq 0) {
+            throw "No cudart64_*.dll found under $cudaPath"
+          }
+          Write-Host "Found CUDA runtime DLL: $($cudartDlls[0].FullName)"
+          nvcc --version
+          if ($LASTEXITCODE -ne 0) {
+            throw "nvcc --version failed with exit code $LASTEXITCODE"
+          }
+
+      - name: Configure CMake (MSVC 2022 + CUDA sm_86)
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          cmake -B build -G "Visual Studio 17 2022" -A x64 -DCMAKE_CUDA_ARCHITECTURES=86
+          if ($LASTEXITCODE -ne 0) {
+            throw "CMake configure failed with exit code $LASTEXITCODE"
+          }
+
+      - name: Build all C++20 and CUDA sm_86 targets (Release)
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          cmake --build build --config Release --parallel
+          if ($LASTEXITCODE -ne 0) {
+            throw "CMake build failed with exit code $LASTEXITCODE"
+          }
+
+      - name: Validate q4engine.exe CLI (--help)
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          & .\build\Release\q4engine.exe --help
+          if ($LASTEXITCODE -ne 0) {
+            throw "q4engine.exe --help exited with code $LASTEXITCODE"
+          }
+
+      - name: Run CPU / non-GPU test suite (CTest)
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          ctest --test-dir build -C Release --output-on-failure -V -R '^(test_types|test_thread_pool|test_gguf|test_tokenizer|test_quant_cpu|test_nvme_ple|test_expert_cache|test_http_server)$'
+          if ($LASTEXITCODE -ne 0) {
+            throw "CTest failed with exit code $LASTEXITCODE"
+          }
