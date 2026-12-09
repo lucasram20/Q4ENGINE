@@ -1,16 +1,17 @@
 # ⚡ q4engine — Qwen4-35B-A3B 3-Tier Hybrid Inference Engine
 
 <p align="left">
-  <a href="https://github.com/lucasram20/QWEN4-35B"><img src="https://img.shields.io/badge/GitHub-lucasram20%2FQWEN4--35B-181717?style=for-the-badge&logo=github" alt="GitHub Repo"></a>
+  <a href="https://github.com/lucasram20/Q4ENGINE"><img src="https://img.shields.io/badge/GitHub-lucasram20%2FQ4ENGINE-181717?style=for-the-badge&logo=github" alt="GitHub Repo"></a>
+  <a href="https://github.com/lucasram20/Q4ENGINE/actions/workflows/ci.yml"><img src="https://github.com/lucasram20/Q4ENGINE/actions/workflows/ci.yml/badge.svg" alt="CI"></a>
   <a href="https://huggingface.co/AtomicChat/Qwen4-35B-A3B-Uncensored-GGUF"><img src="https://img.shields.io/badge/🤗%20Hugging%20Face-Qwen4--35B--A3B%20AD--IQ3__S-FFD21E?style=for-the-badge" alt="Hugging Face Model"></a>
-  <img src="https://img.shields.io/badge/Milestones%201--4-Tasks%201--14%20Complete%20(14%2F14%20ctest)-2EA44F?style=for-the-badge" alt="Milestones 1-4 Complete">
+  <img src="https://img.shields.io/badge/v1.1-14%2F14%20ctest%20%7C%2032%2F32%20MTP%20Parity-2EA44F?style=for-the-badge" alt="v1.1 Verified">
   <a href="LICENSE"><img src="https://img.shields.io/badge/License-Apache--2.0-0969DA?style=for-the-badge&logo=apache&logoColor=white" alt="License: Apache-2.0"></a>
 </p>
 
 <p align="left">
   <img src="https://img.shields.io/badge/C%2B%2B-20-00599C?style=flat-square&logo=cplusplus&logoColor=white" alt="C++20">
   <img src="https://img.shields.io/badge/CUDA-13%2B%20(sm__86)-76B900?style=flat-square&logo=nvidia&logoColor=white" alt="CUDA 13+">
-  <img src="https://img.shields.io/badge/CPU-AVX--512F%20%2F%20AVX2-0071C5?style=flat-square&logo=intel&logoColor=white" alt="AVX-512">
+  <img src="https://img.shields.io/badge/CPU-AVX--512F%20%2F%20VNNI%20%2F%20AVX2-0071C5?style=flat-square&logo=intel&logoColor=white" alt="AVX-512">
   <img src="https://img.shields.io/badge/Platform-Windows%2010%2F11%20x64-0078D6?style=flat-square&logo=windows&logoColor=white" alt="Windows x64">
   <img src="https://img.shields.io/badge/Build-CMake%203.24%2B%20%7C%20MSVC%202022-064F8C?style=flat-square&logo=cmake&logoColor=white" alt="CMake">
 </p>
@@ -33,29 +34,41 @@ Instead of forcing 31.09 GB of weights into 4 GB VRAM or 16 GB RAM, `q4engine` p
 | **KV Cache + DeltaNet State + QSA Indexer** (16K ctx) | `Q8_0`, `FP16`, `FP32` | **0.277 GB** | **Tier 1 · GPU VRAM** | Unified state + MTP checkpoint/rollback |
 | **GPU Scratch & Activation Buffers** | `FP32` / `FP16` | **~0.080 GB** | **Tier 1 · GPU VRAM** | Total fixed VRAM **~2.868 GB** (leaves ~0.3–0.9 GB hot cache) |
 | **Token Embeddings** (`token_embd.weight`) | `Q8_0` | **0.540 GB** | **Tier 2/3 · RAM / NVMe** | Single-row direct read / small LRU |
-| **Routed MoE Experts** (`blk.0..40`, 10,496 experts) | `IQ4_XS`, `IQ3_S`, `Q4_K`, `Q8_0` | **16.417 GB** | **Tier 1 + Tier 2 + Tier 3** | Concurrent CUDA hot slots + capped AVX-512 RAM Arena + async NVMe |
+| **Routed MoE Experts** (`blk.0..40`, 10,496 experts) | `IQ4_XS`, `IQ3_S`, `Q4_K`, `Q8_0` | **16.417 GB** | **Tier 1 + Tier 2 + Tier 3** | Split trunk/MTP pools, non-PLE zero-copy `mmap` + `PrefetchVirtualMemory` (or split `direct` arena), single-barrier 4×4 AVX-512F CPU MoE |
 | **PLE N-Gram Table** (`per_layer_token_embd.weight`) | `Q4_0` | **11.520 GB** | **Tier 3 · Gen4 NVMe Only** | 16 rows × 72 B (1.15 KB/tok) direct overlapped read + 64 MB row cache |
 
 ---
 
 ## 📊 Live RTX 3050 Ti Benchmarks (`--bench 512,128`)
 
-Measured directly with `q4engine.exe` on **NVIDIA GeForce RTX 3050 Ti Laptop (4,096 MiB VRAM, WDDM)** + **Intel Core i7-11800H (8C/16T AVX-512F)** + **16 GB DDR4-3200** + **PCIe Gen4 NVMe** running `Qwen4-35B-A3B-Uncensored-AD-IQ3_S.gguf` (`--ctx 16384`, `--mtp`, `--draft-k 2`):
+Measured directly with `q4engine.exe` on **NVIDIA GeForce RTX 3050 Ti Laptop (4,096 MiB VRAM, WDDM)** + **Intel Core i7-11800H (8C/16T AVX-512F / VNNI)** + **16 GB DDR4-3200** + **PCIe Gen4 NVMe** running `Qwen4-35B-A3B-Uncensored-AD-IQ3_S.gguf` (`--mtp`, `--draft-k 2`, greedy `--temp 0`, 0 CUDA OOMs, coherent output across all runs):
 
-```text
+```powershell
 .\build\Release\q4engine.exe -m G:\Qwen4-35B\models\Qwen4-35B-A3B-Uncensored-AD-IQ3_S.gguf --bench 512,128
 ```
 
-| Metric | Measured Result |
-|---|---|
-| **MemoryPlan** | `VRAM free=3295.7/4095.5 MiB (reserve=256.0 MiB): fixed=2859.9 MiB, hot_experts=178.5 MiB (56 slots), RAM arena=2769.9 MiB (869 slots, avail=4820.9 MiB), lm_head=GPU, mtp=GPU, ctx=16384` |
-| **Prompt Prefill (512 tokens)** | `53146.87 ms` (**9.63 tok/s**) |
-| **Token Generation (128 tokens)** | `32763.55 ms` (**3.91 tok/s**) |
-| **MTP `blk.40` Speculation** | `steps=55`, `drafts=108`, `accepted=73` (**67.6% acceptance**, **2.33 avg tok/step**) |
-| **Expert Tier Breakdown (103,628 accesses)** | Tier-1 VRAM **0.5%** (`481`), Tier-2 RAM **22.3%** (`23,090`), Tier-3 NVMe **77.3%** (`80,057`) |
-| **Stage Breakdown (`84285.06 ms`)** | `PLE` `4.06 ms` (`0.0%`), `ROUTER` `7908.36 ms` (`9.4%`), `MOE_CPU` `73438.22 ms` (`87.1%`), `LM_HEAD` `675.80 ms` (`0.8%`), `MTP_DRAFT` `2258.63 ms` (`2.7%`) |
-| **Peak GPU VRAM** | **3792.38 MiB (`3.703 GiB`)** / `4095.50 MiB` total (`min free 303.12 MiB` — zero OOM under WDDM) |
-| **Peak Process RAM** | **2331.29 MiB (`2.277 GiB`)** Working Set (`current WS: 2305.26 MiB`, `private: 6034.62 MiB` — 11.52 GB PLE table stays 0% in RAM) |
+### v1.0 vs v1.1 Performance Comparison (`--bench 512,128`)
+
+| Configuration | Prefill (512 tok) | Decode (128 tok) | MTP `blk.40` | Expert Tiers (VRAM / RAM / NVMe) | `MOE_CPU` Stage | Peak VRAM (min free) | Peak RAM WS (`private`) |
+|---|---|---|---|---|---|---|---|
+| **v1.0 Baseline** (`direct`, `lm_head=GPU`, `ctx=16384`) | `53146.87 ms` (**9.63 tok/s**) | `32763.55 ms` (**3.91 tok/s**) | `67.6%` (`73/108`, `2.33 tok/step`) | `0.5%` / `22.3%` / `77.3%` | `73438.22 ms` | `3792.38 MiB` (`303.12 MiB`) | `2331.29 MiB` (`6034.62 MiB`) |
+| **v1.1 Default** (`--expert-io mmap --ctx 16384`, `lm_head=GPU`, `cpu_moe=fp32`) | `23666.94 ms` (**21.63 tok/s**, **2.25×**) | `18542.68 ms` (**6.90 tok/s**, **1.76×**) | `69.2%` (`74/107`, `2.37 tok/step`) | `0.0%` / `100.0%` / `0.0%` | `30278.39 ms` (`7.885 ms/call`) | `4095.50 MiB` (`0.00 MiB`) | `10128.07 MiB` (`3286.78 MiB`) |
+| **v1.1 `--lm-head-cpu`** (`--ctx 16384`, `252` VRAM trunk slots @ `1.62 MiB`) | `26293.68 ms` (**19.47 tok/s**) | `20204.56 ms` (**6.34 tok/s**) | `69.8%` (`74/106`, `2.37 tok/step`) | `17.4%` (`19,621`) / `82.6%` (`93,079`) / `0.0%` | `30920.93 ms` (`8.137 ms`) | `3999.25 MiB` (`96.25 MiB`) | `9951.38 MiB` (`3691.27 MiB`) |
+| **v1.1 `--ctx 4096 --lm-head-cpu`** (`374` VRAM trunk slots @ `1.62 MiB`) | `26097.82 ms` (**19.62 tok/s**) | `18953.22 ms` (**6.75 tok/s**) | `69.8%` (`74/106`) | `19.0%` (`21,569`) / `81.0%` (`92,011`) / `0.0%` | `29638.54 ms` (`7.800 ms`) | `3999.25 MiB` (`96.25 MiB`) | `9983.40 MiB` (`3690.27 MiB`) |
+| **v1.1 `--expert-io direct`** (`--ctx 16384`, `3809` trunk + `32` MTP split RAM slots) | `25824.42 ms` (**19.83 tok/s**, **2.06×**) | `17966.81 ms` (**7.12 tok/s**, **1.82×**) | `69.2%` (`74/107`, `2.37 tok/step`) | `0.0%` / `79.5%` (`81,648`) / `20.5%` (`21,019`) | `31502.89 ms` (`8.204 ms`) | `4095.50 MiB` (`0.00 MiB`) | `6410.59 MiB` (`9555.50 MiB`) |
+| **v1.1 `--cpu-vnni`** (`mmap --ctx 16384`, experimental `Q8_K` opt-in) | `21063.12 ms` (**24.31 tok/s**, **2.52×**) | `30118.64 ms` (**4.25 tok/s**) | `43.4%` (`59/136`, `1.86 tok/step`) | — | `30598.86 ms` (`5.625 ms/call`) | `4095.50 MiB` | `9384.99 MiB` (`3285.75 MiB`) |
+
+<details>
+<summary>Detailed Stage Timings &amp; Notes (v1.1 Measured Breakdown)</summary>
+
+- **v1.1 Default (`--expert-io mmap --ctx 16384`):** `ROUTER 8250.62 ms (2.149 ms)`, `LM_HEAD 653.77 ms (8.071 ms)`, `MTP_DRAFT 1499.03 ms (27.760 ms)`.
+- **v1.1 `--lm-head-cpu` (`--ctx 16384`):** `ROUTER 8070.40 ms (2.124 ms)`, `LM_HEAD 1991.76 ms (24.897 ms)`, `MTP_DRAFT 2609.75 ms (49.241 ms)`.
+- **v1.1 `--ctx 4096 --lm-head-cpu`:** `ROUTER 8146.84 ms (2.144 ms)`, `LM_HEAD 1804.29 ms (22.554 ms)`, `MTP_DRAFT 2567.26 ms (48.439 ms)`. Back-to-back warm thermal Run 2: Prefill `31169.95 ms` (`16.43 tok/s`), Decode `21988.36 ms` (`5.82 tok/s`), Tiers `19.0% VRAM / 81.0% RAM`.
+- **v1.1 `--expert-io direct` (`--ctx 16384`):** `ROUTER 8416.95 ms (2.192 ms)`, `LM_HEAD 624.79 ms (7.713 ms)`, `MTP_DRAFT 1834.51 ms (33.972 ms)`. Split trunk/MTP pool allocation increases Tier-2 RAM hits from `22.3%` (v1.0) to `79.5%`.
+- **Why `--cpu-vnni` is opt-in (off by default):** While `Q8_K` VNNI reaches `24.31 tok/s` prefill (`2.52×`) and accelerates `output.weight` CPU fallback (`22.55–24.90 ms/call` in `--lm-head-cpu`), `Q8_K` activation rounding lowers `blk.40` MTP acceptance from `69.2%` to `43.4%` and increases `MOE_CPU` calls (`3840 -> 5440`), making FP32 4×4 AVX-512F faster and bit-exact (`32/32` greedy parity) for decode.
+- **Zero-PLE-Leak Guardrail:** `per_layer_token_embd.weight` (11.52 GB PLE table) stays strictly outside the `MapViewOfFile` range in `mmap` mode and is always read via unbuffered `FILE_FLAG_NO_BUFFERING` NVMe I/O.
+
+</details>
 
 ---
 
@@ -99,8 +112,8 @@ All 14 tasks across Milestones 1–4 are complete, zero-warning on MSVC `/W4` + 
 
 ### 1. Clone the Repository
 ```powershell
-git clone https://github.com/lucasram20/QWEN4-35B.git
-cd QWEN4-35B
+git clone https://github.com/lucasram20/Q4ENGINE.git
+cd Q4ENGINE
 ```
 
 ### 2. Download the GGUF Model
@@ -139,6 +152,9 @@ ctest --test-dir build -C Release --output-on-failure
 | `--ram-budget <MB>` | `0` (auto) | Tier-2 expert RAM arena cap in MiB (`0` = `min(10240, avail - 2048)`) |
 | `--vram-reserve <MB>` | `256` | Free VRAM headroom reserved for Windows WDDM |
 | `--threads <int>` | `8` | CPU thread pool worker count |
+| `--expert-io <mmap|direct>` | `mmap` | Routed expert I/O mode (`mmap` = zero-copy non-PLE view + `PrefetchVirtualMemory`; `direct` = split Tier-2 RAM arena + NVMe; 11.52 GB PLE always direct NVMe) |
+| `--lm-head-cpu` | off | Place 540 MiB `output.weight` on CPU via VNNI `Q8_K` to free VRAM for hot trunk experts |
+| `--cpu-vnni` | off | Opt-in experimental VNNI `Q8_K` quantization for CPU MoE (default uses FP32 4×4 AVX-512F for `32/32` bit-exact MTP parity) |
 | `--mtp` / `--no-mtp` | `--mtp` | Enable/disable `blk.40` MTP speculative decoding |
 | `--draft-k <int>` | `2` | MTP speculative draft length (`1..2`) |
 | `--temp <float>` | `0.6` | Sampling temperature (`0` for greedy; `--bench` defaults to `0.0` unless `--temp` is passed) |
@@ -218,7 +234,10 @@ curl -N -X POST http://127.0.0.1:8080/v1/chat/completions \
 ## 📁 Project Structure
 
 ```text
-QWEN4-35B/
+Q4ENGINE/
+├── .github/
+│   └── workflows/
+│       └── ci.yml                        # Windows MSVC 2022 + CUDA sm_86 build & CPU test CI
 ├── .gitignore
 ├── CMakeLists.txt
 ├── LICENSE
