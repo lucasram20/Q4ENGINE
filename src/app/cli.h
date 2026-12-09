@@ -19,6 +19,7 @@ enum class RunMode {
 struct CliOptions {
     RunMode mode = RunMode::Help;
 
+    std::string profile;
     std::string model_path = "models\\Qwen4-35B-A3B-Uncensored-AD-IQ3_S.gguf";
     int ctx = 16384;
     size_t ram_budget_mb = 0;
@@ -31,6 +32,7 @@ struct CliOptions {
 
     bool enable_mtp = true;
     int draft_k = 2;
+    int max_gpu_temp_c = 78;
 
     float temp = 0.6f;
     bool temp_explicit = false;

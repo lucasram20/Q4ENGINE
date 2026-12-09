@@ -1,6 +1,7 @@
 #include "app/cli.h"
 #include "app/http_server.h"
 #include "core/profiler.h"
+#include "core/thermal.h"
 #include "model/mtp_drafter.h"
 #include "model/qwen4_graph.h"
 #include "model/sampler.h"
@@ -154,7 +155,20 @@ void sample_vram_usage(size_t& total_bytes, size_t& min_free_bytes) {
     }
 }
 
+bool resolve_profile_name(const std::string& name, std::string& canonical_out) {
+    if (name == "fast-2bit" || name == "2bit" || name == "fast") {
+        canonical_out = "fast-2bit";
+        return true;
+    }
+    if (name == "quality-3bit" || name == "3bit" || name == "quality") {
+        canonical_out = "quality-3bit";
+        return true;
+    }
+    return false;
+}
+
 void print_runtime_memory_telemetry(const MtpDrafter& drafter,
+                                    const ThermalGuard& thermal,
                                     size_t total_vram,
                                     size_t min_free_vram) {
     constexpr double kMiB = 1024.0 * 1024.0;
@@ -200,10 +214,24 @@ void print_runtime_memory_telemetry(const MtpDrafter& drafter,
     } else {
         std::printf("MTP blk.40:  disabled/inactive\n");
     }
+
+    const ThermalTelemetry& tt = thermal.telemetry();
+    if (tt.available) {
+        std::printf("GPU Temp: start=%d°C, peak=%d°C, end=%d°C (power=%.1fW, pauses=%llu, cool=%.1fms)\n",
+                    tt.start_temp_c,
+                    tt.peak_temp_c,
+                    tt.last_temp_c,
+                    static_cast<double>(tt.last_power_mw) / 1000.0,
+                    static_cast<unsigned long long>(tt.pace_events),
+                    tt.total_cool_ms);
+    } else {
+        std::printf("GPU Temp: unavailable (NVML not loaded)\n");
+    }
 }
 
 Status generate_chat_turn(Qwen4Model& model,
                           MtpDrafter& drafter,
+                          ThermalGuard* thermal,
                           const std::vector<ChatMessage>& messages,
                           const SamplingParams& params,
                           int max_tokens,
@@ -240,6 +268,9 @@ Status generate_chat_turn(Qwen4Model& model,
     st = model.forward(prompt_ids.data(), static_cast<int>(prompt_ids.size()), logits.data(), hidden.data());
     if (!st.is_ok()) {
         return st;
+    }
+    if (thermal != nullptr) {
+        thermal->sample();
     }
 
     const int effective_max = std::min(max_tokens, max_ctx - static_cast<int>(prompt_ids.size()));
@@ -338,6 +369,9 @@ Status generate_chat_turn(Qwen4Model& model,
 
             last_tok = step_accepted.back();
             hidden.swap(next_hidden);
+            if (thermal != nullptr) {
+                thermal->pace_if_hot();
+            }
         }
     } else {
         history.push_back(cur_tok);
@@ -367,9 +401,15 @@ Status generate_chat_turn(Qwen4Model& model,
                 out_stats.finish_reason = "length";
                 break;
             }
+            if (thermal != nullptr) {
+                thermal->pace_if_hot();
+            }
         }
     }
 
+    if (thermal != nullptr) {
+        thermal->sample();
+    }
     return Status::ok();
 }
 
@@ -425,7 +465,7 @@ std::vector<int32_t> build_bench_prompt(const Tokenizer& tok, int prompt_len) {
     return out;
 }
 
-int run_bench_mode(Qwen4Model& model, MtpDrafter& drafter, const CliOptions& opts) {
+int run_bench_mode(Qwen4Model& model, MtpDrafter& drafter, ThermalGuard& thermal, const CliOptions& opts) {
     const int prompt_len = opts.bench_prompt_len;
     const int gen_len = opts.bench_gen_len;
     const int max_ctx = model.kv_state().max_ctx();
@@ -450,6 +490,7 @@ int run_bench_mode(Qwen4Model& model, MtpDrafter& drafter, const CliOptions& opt
     }
     model.profiler().reset();
     drafter.reset_stats();
+    thermal.reset_telemetry();
 
     size_t total_vram = 0;
     size_t min_free_vram = 0;
@@ -460,14 +501,16 @@ int run_bench_mode(Qwen4Model& model, MtpDrafter& drafter, const CliOptions& opt
     std::vector<float> logits(static_cast<size_t>(vocab_size), 0.0f);
     std::vector<float> hidden(hc_dim, 0.0f);
 
-    std::printf("Running benchmark: prompt=%d tokens, generate=%d tokens, mtp=%s (k=%d), "
-                "expert_io=%s, lm_head=%s, cpu_moe=%s...\n",
+    std::printf("Running benchmark: profile=%s, prompt=%d tokens, generate=%d tokens, mtp=%s (k=%d), "
+                "expert_io=%s, lm_head=%s, cpu_moe=%s, max_gpu_temp=%d°C...\n",
+                opts.profile.empty() ? "custom" : opts.profile.c_str(),
                 prompt_len, gen_len,
                 (opts.enable_mtp && drafter.is_ready()) ? "ON" : "OFF",
                 opts.draft_k,
                 model.expert_cache().is_mmap_mode() ? "mmap" : "direct",
                 model.memory_plan().lm_head_on_gpu ? "GPU" : "CPU",
-                model.use_cpu_vnni() ? "vnni" : "fp32");
+                model.use_cpu_vnni() ? "vnni" : "fp32",
+                opts.max_gpu_temp_c);
 
     // 1. Timed Prefill
     const auto t_prefill_start = std::chrono::steady_clock::now();
@@ -480,6 +523,7 @@ int run_bench_mode(Qwen4Model& model, MtpDrafter& drafter, const CliOptions& opt
     const double prompt_ms =
         std::chrono::duration<double, std::milli>(t_prefill_end - t_prefill_start).count();
     sample_vram_usage(total_vram, min_free_vram);
+    thermal.sample();
 
     SamplingParams bench_params;
     bench_params.temp = opts.temp_explicit ? opts.temp : 0.0f;
@@ -536,6 +580,9 @@ int run_bench_mode(Qwen4Model& model, MtpDrafter& drafter, const CliOptions& opt
             if ((decoded_count & 15) == 0) {
                 sample_vram_usage(total_vram, min_free_vram);
             }
+            if (decoded_count < gen_len) {
+                thermal.pace_if_hot();
+            }
         }
     } else {
         history.push_back(cur_tok);
@@ -552,6 +599,9 @@ int run_bench_mode(Qwen4Model& model, MtpDrafter& drafter, const CliOptions& opt
             if ((decoded_count & 15) == 0) {
                 sample_vram_usage(total_vram, min_free_vram);
             }
+            if (decoded_count < gen_len) {
+                thermal.pace_if_hot();
+            }
         }
     }
 
@@ -559,16 +609,19 @@ int run_bench_mode(Qwen4Model& model, MtpDrafter& drafter, const CliOptions& opt
     const double gen_ms =
         std::chrono::duration<double, std::milli>(t_gen_end - t_gen_start).count();
     sample_vram_usage(total_vram, min_free_vram);
+    thermal.sample();
 
-    std::printf("\nConfig:     expert_io=%s, lm_head=%s, cpu_moe=%s, mtp=%s (k=%d)\n",
+    std::printf("\nConfig:     profile=%s, expert_io=%s, lm_head=%s, cpu_moe=%s, mtp=%s (k=%d), max_gpu_temp=%d°C\n",
+                opts.profile.empty() ? "custom" : opts.profile.c_str(),
                 model.expert_cache().is_mmap_mode() ? "mmap" : "direct",
                 model.memory_plan().lm_head_on_gpu ? "GPU" : "CPU",
                 model.use_cpu_vnni() ? "vnni" : "fp32",
                 (opts.enable_mtp && drafter.is_ready()) ? "ON" : "OFF",
-                opts.draft_k);
+                opts.draft_k,
+                opts.max_gpu_temp_c);
     std::printf("MemoryPlan: %s\n\n", model.memory_plan().summary.c_str());
     std::printf("%s\n", model.profiler().format_report(prompt_len, prompt_ms, decoded_count, gen_ms).c_str());
-    print_runtime_memory_telemetry(drafter, total_vram, min_free_vram);
+    print_runtime_memory_telemetry(drafter, thermal, total_vram, min_free_vram);
 
     const std::string text = model.tokenizer().decode(generated);
     std::printf("\n=== Sample Greedy Output (%zu tokens) ===\n%s\n",
@@ -576,7 +629,7 @@ int run_bench_mode(Qwen4Model& model, MtpDrafter& drafter, const CliOptions& opt
     return 0;
 }
 
-int run_one_shot_mode(Qwen4Model& model, MtpDrafter& drafter, const CliOptions& opts) {
+int run_one_shot_mode(Qwen4Model& model, MtpDrafter& drafter, ThermalGuard& thermal, const CliOptions& opts) {
     SamplingParams params;
     params.temp = opts.temp;
     params.top_k = opts.top_k;
@@ -589,7 +642,7 @@ int run_one_shot_mode(Qwen4Model& model, MtpDrafter& drafter, const CliOptions& 
     const std::vector<ChatMessage> msgs = {{"user", opts.prompt}};
     GenerateStats stats;
     Status st = generate_chat_turn(
-        model, drafter, msgs, params, opts.max_tokens,
+        model, drafter, &thermal, msgs, params, opts.max_tokens,
         opts.enable_thinking, opts.enable_mtp, opts.draft_k,
         [](const std::string& piece) -> bool {
             if (!piece.empty()) {
@@ -607,7 +660,7 @@ int run_one_shot_mode(Qwen4Model& model, MtpDrafter& drafter, const CliOptions& 
     return 0;
 }
 
-int run_interactive_mode(Qwen4Model& model, MtpDrafter& drafter, const CliOptions& opts) {
+int run_interactive_mode(Qwen4Model& model, MtpDrafter& drafter, ThermalGuard& thermal, const CliOptions& opts) {
     SamplingParams params;
     params.temp = opts.temp;
     params.top_k = opts.top_k;
@@ -619,10 +672,11 @@ int run_interactive_mode(Qwen4Model& model, MtpDrafter& drafter, const CliOption
 
     std::printf("q4engine interactive chat ready.\n");
     std::printf("MemoryPlan: %s\n", model.memory_plan().summary.c_str());
-    std::printf("MTP: %s (draft_k=%d) | Thinking: %s\n",
+    std::printf("MTP: %s (draft_k=%d) | Thinking: %s | GPU Temp Guard: %s\n",
                 (opts.enable_mtp && drafter.is_ready()) ? "ON" : "OFF",
                 opts.draft_k,
-                opts.enable_thinking ? "ON" : "OFF");
+                opts.enable_thinking ? "ON" : "OFF",
+                opts.max_gpu_temp_c > 0 ? (std::to_string(opts.max_gpu_temp_c) + "°C").c_str() : "OFF");
     std::printf("Commands: /clear, /stats, /quit\n");
 
     std::vector<ChatMessage> history;
@@ -655,6 +709,7 @@ int run_interactive_mode(Qwen4Model& model, MtpDrafter& drafter, const CliOption
             (void)model.reset();
             model.profiler().reset();
             drafter.reset_stats();
+            thermal.reset_telemetry();
             total_prompt_toks = 0;
             total_prompt_ms = 0.0;
             total_gen_toks = 0;
@@ -664,11 +719,12 @@ int run_interactive_mode(Qwen4Model& model, MtpDrafter& drafter, const CliOption
         }
         if (line == "/stats") {
             sample_vram_usage(total_vram, min_free_vram);
+            thermal.sample();
             std::printf("%s\n",
                         model.profiler().format_report(
                             total_prompt_toks, total_prompt_ms,
                             total_gen_toks, total_gen_ms).c_str());
-            print_runtime_memory_telemetry(drafter, total_vram, min_free_vram);
+            print_runtime_memory_telemetry(drafter, thermal, total_vram, min_free_vram);
             continue;
         }
 
@@ -682,7 +738,7 @@ int run_interactive_mode(Qwen4Model& model, MtpDrafter& drafter, const CliOption
         auto t_first = t_start;
 
         Status st = generate_chat_turn(
-            model, drafter, history, params, opts.max_tokens,
+            model, drafter, &thermal, history, params, opts.max_tokens,
             opts.enable_thinking, opts.enable_mtp, opts.draft_k,
             [&](const std::string& piece) -> bool {
                 if (!first_token_seen) {
@@ -729,7 +785,7 @@ int run_interactive_mode(Qwen4Model& model, MtpDrafter& drafter, const CliOption
     return 0;
 }
 
-int run_server_mode(Qwen4Model& model, MtpDrafter& drafter, const CliOptions& opts) {
+int run_server_mode(Qwen4Model& model, MtpDrafter& drafter, ThermalGuard& thermal, const CliOptions& opts) {
     g_stop_requested.store(false, std::memory_order_release);
     ::SetConsoleCtrlHandler(console_ctrl_handler, TRUE);
 
@@ -759,7 +815,7 @@ int run_server_mode(Qwen4Model& model, MtpDrafter& drafter, const CliOptions& op
         sp.presence_penalty = req.presence_penalty;
         sp.seed = req.seed;
         return generate_chat_turn(
-            model, drafter, req.messages, sp, req.max_tokens,
+            model, drafter, &thermal, req.messages, sp, req.max_tokens,
             req.enable_thinking, opts.enable_mtp, opts.draft_k,
             on_piece, out_stats);
     });
@@ -800,6 +856,8 @@ void print_cli_usage(const char* argv0) {
         "q4engine — Qwen4-35B-A3B 3-Tier Hybrid Inference Engine (CUDA sm_86 + AVX-512 + Direct NVMe)\n\n"
         "Usage: %s [options]\n\n"
         "Model & Memory Options:\n"
+        "  --profile <name>           Quant & thermal preset (explicit flags override):\n"
+        "                             fast-2bit (2bit, fast) | quality-3bit (3bit, quality)\n"
         "  -m, --model <path>         Path to qwen4exp GGUF file\n"
         "                             (default: models\\Qwen4-35B-A3B-Uncensored-AD-IQ3_S.gguf)\n"
         "  --ctx <int>                Maximum context length (default: 16384)\n"
@@ -810,7 +868,8 @@ void print_cli_usage(const char* argv0) {
         "  --lm-head-cpu              Place 540 MiB output.weight on CPU (+~350 Tier-1 VRAM hot experts)\n"
         "  --cpu-vnni                 Enable experimental VNNI Q8_K quantization for CPU MoE (default: off / FP32 exact)\n"
         "  --mtp / --no-mtp           Enable/disable blk.40 MTP speculative decoding (default: --mtp)\n"
-        "  --draft-k <int>            MTP speculative draft length 1..2 (default: 2)\n\n"
+        "  --draft-k <int>            MTP speculative draft length 1..2 (default: 2)\n"
+        "  --max-gpu-temp <C>         NVML GPU thermal pacing limit in C (default: 78, 0 = monitor only)\n\n"
         "Sampling & Prompt Options:\n"
         "  --temp <float>             Sampling temperature, 0 for greedy (default: 0.6)\n"
         "  --top-k <int>              Top-k truncation (default: 20)\n"
@@ -844,6 +903,17 @@ Status parse_cli_args(int argc, char** argv, CliOptions& out) {
     bool has_bench = false;
     bool has_server = false;
 
+    struct ExplicitFlags {
+        bool model_path = false;
+        bool ctx = false;
+        bool vram_reserve_mb = false;
+        bool threads = false;
+        bool expert_io = false;
+        bool enable_mtp = false;
+        bool draft_k = false;
+        bool max_gpu_temp_c = false;
+    } explicit_flags;
+
     for (int i = 1; i < argc; ++i) {
         const std::string arg = argv[i];
         auto require_val = [&](const char*& val) -> Status {
@@ -858,11 +928,20 @@ Status parse_cli_args(int argc, char** argv, CliOptions& out) {
             out.mode = RunMode::Help;
             return Status::ok();
         }
-        if (arg == "-m" || arg == "--model") {
+        if (arg == "--profile") {
+            const char* v = nullptr;
+            Status st = require_val(v);
+            if (!st.is_ok()) return st;
+            if (!resolve_profile_name(v, out.profile)) {
+                return Status::error("Invalid --profile value (expected fast-2bit|2bit|fast or quality-3bit|3bit|quality): " +
+                                     std::string(v));
+            }
+        } else if (arg == "-m" || arg == "--model") {
             const char* v = nullptr;
             Status st = require_val(v);
             if (!st.is_ok()) return st;
             out.model_path = v;
+            explicit_flags.model_path = true;
         } else if (arg == "--ctx") {
             const char* v = nullptr;
             Status st = require_val(v);
@@ -870,6 +949,7 @@ Status parse_cli_args(int argc, char** argv, CliOptions& out) {
             if (!parse_int_strict(v, out.ctx) || out.ctx <= 0) {
                 return Status::error("Invalid --ctx value: " + std::string(v));
             }
+            explicit_flags.ctx = true;
         } else if (arg == "--ram-budget") {
             const char* v = nullptr;
             Status st = require_val(v);
@@ -888,6 +968,7 @@ Status parse_cli_args(int argc, char** argv, CliOptions& out) {
                 return Status::error("Invalid --vram-reserve value: " + std::string(v));
             }
             out.vram_reserve_mb = static_cast<size_t>(mb);
+            explicit_flags.vram_reserve_mb = true;
         } else if (arg == "--threads") {
             const char* v = nullptr;
             Status st = require_val(v);
@@ -895,6 +976,7 @@ Status parse_cli_args(int argc, char** argv, CliOptions& out) {
             if (!parse_int_strict(v, out.threads) || out.threads <= 0) {
                 return Status::error("Invalid --threads value: " + std::string(v));
             }
+            explicit_flags.threads = true;
         } else if (arg == "--expert-io") {
             const char* v = nullptr;
             Status st = require_val(v);
@@ -907,14 +989,17 @@ Status parse_cli_args(int argc, char** argv, CliOptions& out) {
             } else {
                 return Status::error("Invalid --expert-io value (expected mmap or direct): " + mode);
             }
+            explicit_flags.expert_io = true;
         } else if (arg == "--lm-head-cpu") {
             out.force_lm_head_cpu = true;
         } else if (arg == "--cpu-vnni") {
             out.cpu_vnni = true;
         } else if (arg == "--mtp") {
             out.enable_mtp = true;
+            explicit_flags.enable_mtp = true;
         } else if (arg == "--no-mtp") {
             out.enable_mtp = false;
+            explicit_flags.enable_mtp = true;
         } else if (arg == "--draft-k") {
             const char* v = nullptr;
             Status st = require_val(v);
@@ -922,6 +1007,15 @@ Status parse_cli_args(int argc, char** argv, CliOptions& out) {
             if (!parse_int_strict(v, out.draft_k) || out.draft_k < 1 || out.draft_k > 2) {
                 return Status::error("Invalid --draft-k value (must be 1 or 2): " + std::string(v));
             }
+            explicit_flags.draft_k = true;
+        } else if (arg == "--max-gpu-temp") {
+            const char* v = nullptr;
+            Status st = require_val(v);
+            if (!st.is_ok()) return st;
+            if (!parse_int_strict(v, out.max_gpu_temp_c) || out.max_gpu_temp_c < 0) {
+                return Status::error("Invalid --max-gpu-temp value (expected >= 0): " + std::string(v));
+            }
+            explicit_flags.max_gpu_temp_c = true;
         } else if (arg == "--temp") {
             const char* v = nullptr;
             Status st = require_val(v);
@@ -1019,6 +1113,26 @@ Status parse_cli_args(int argc, char** argv, CliOptions& out) {
         }
     }
 
+    if (out.profile == "fast-2bit") {
+        if (!explicit_flags.model_path) out.model_path = "models\\Qwen4-35B-A3B-Uncensored-AD-IQ2_XS.gguf";
+        if (!explicit_flags.expert_io) out.expert_io = ExpertIoMode::Mmap;
+        if (!explicit_flags.ctx) out.ctx = 8192;
+        if (!explicit_flags.vram_reserve_mb) out.vram_reserve_mb = 384;
+        if (!explicit_flags.threads) out.threads = 6;
+        if (!explicit_flags.enable_mtp) out.enable_mtp = true;
+        if (!explicit_flags.draft_k) out.draft_k = 1;
+        if (!explicit_flags.max_gpu_temp_c) out.max_gpu_temp_c = 78;
+    } else if (out.profile == "quality-3bit") {
+        if (!explicit_flags.model_path) out.model_path = "models\\Qwen4-35B-A3B-Uncensored-AD-IQ3_S.gguf";
+        if (!explicit_flags.expert_io) out.expert_io = ExpertIoMode::Direct;
+        if (!explicit_flags.ctx) out.ctx = 16384;
+        if (!explicit_flags.vram_reserve_mb) out.vram_reserve_mb = 384;
+        if (!explicit_flags.threads) out.threads = 6;
+        if (!explicit_flags.enable_mtp) out.enable_mtp = true;
+        if (!explicit_flags.draft_k) out.draft_k = 2;
+        if (!explicit_flags.max_gpu_temp_c) out.max_gpu_temp_c = 78;
+    }
+
     const int mode_count =
         (has_prompt ? 1 : 0) + (has_interactive ? 1 : 0) + (has_bench ? 1 : 0) + (has_server ? 1 : 0);
     if (mode_count > 1) {
@@ -1067,15 +1181,18 @@ int run_cli(const CliOptions& opts) {
         }
     }
 
+    ThermalGuard thermal;
+    thermal.init(opts.max_gpu_temp_c);
+
     switch (opts.mode) {
         case RunMode::Bench:
-            return run_bench_mode(model, drafter, opts);
+            return run_bench_mode(model, drafter, thermal, opts);
         case RunMode::OneShot:
-            return run_one_shot_mode(model, drafter, opts);
+            return run_one_shot_mode(model, drafter, thermal, opts);
         case RunMode::Interactive:
-            return run_interactive_mode(model, drafter, opts);
+            return run_interactive_mode(model, drafter, thermal, opts);
         case RunMode::Server:
-            return run_server_mode(model, drafter, opts);
+            return run_server_mode(model, drafter, thermal, opts);
         case RunMode::Help:
             print_cli_usage("q4engine.exe");
             return 0;

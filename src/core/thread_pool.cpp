@@ -9,7 +9,7 @@
 namespace q4 {
 namespace {
 
-constexpr int kSpinIterations = 2000;
+constexpr int kSpinIterations = 400;
 
 inline void cpu_pause() noexcept {
 #if defined(_MSC_VER) && (defined(_M_X64) || defined(_M_IX86))

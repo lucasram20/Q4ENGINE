@@ -117,7 +117,7 @@ jobs:
         shell: pwsh
         run: |
           $ErrorActionPreference = 'Stop'
-          ctest --test-dir build -C Release --output-on-failure -V -R '^(test_types|test_thread_pool|test_gguf|test_tokenizer|test_quant_cpu|test_nvme_ple|test_expert_cache|test_http_server)$'
+          ctest --test-dir build -C Release --output-on-failure -V -R '^(test_types|test_thread_pool|test_gguf|test_tokenizer|test_quant_cpu|test_nvme_ple|test_expert_cache|test_http_server|test_profiles_thermal)$'
           if ($LASTEXITCODE -ne 0) {
             throw "CTest failed with exit code $LASTEXITCODE"
           }

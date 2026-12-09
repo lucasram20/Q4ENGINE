@@ -1190,14 +1190,12 @@ Status Qwen4Model::run_chunk(const int32_t* chunk_tokens,
         Q4_CUDA_CHECK(cudaEventRecord(cuda_ctx_.router_done_event, s));
 
         // Immediately schedule shared expert on GPU compute_stream while router D2H completes.
-        if (lw.t_sh_gate == lw.t_sh_up && lw.t_sh_up == lw.t_sh_down) {
-            cuda::moe_shared_expert(
-                scratch_.h, lw.ffn_gate_inp_shexp, lw.t_sh_gate,
-                lw.ffn_gate_shexp, lw.ffn_up_shexp, lw.ffn_down_shexp,
-                scratch_.block_out, scratch_.moe_scratch, n, D, cfg_.ff_shexp, s);
-        } else {
-            return Status::error("Shared expert tensors have mismatched types in layer " + std::to_string(l));
-        }
+        cuda::moe_shared_expert(
+            scratch_.h, lw.ffn_gate_inp_shexp,
+            lw.t_sh_gate, lw.ffn_gate_shexp,
+            lw.t_sh_up, lw.ffn_up_shexp,
+            lw.t_sh_down, lw.ffn_down_shexp,
+            scratch_.block_out, scratch_.moe_scratch, n, D, cfg_.ff_shexp, s);
 
         const auto t_rwait = std::chrono::steady_clock::now();
         Q4_CUDA_CHECK(cudaEventSynchronize(cuda_ctx_.router_done_event));
@@ -1362,7 +1360,7 @@ Status Qwen4Model::run_chunk(const int32_t* chunk_tokens,
             // Ensure copy_stream waits until compute_stream finishes reading all Tier-1 slots in this chunk.
             Q4_CUDA_CHECK(cudaEventRecord(cuda_ctx_.router_done_event, s));
             Q4_CUDA_CHECK(cudaStreamWaitEvent(cuda_ctx_.copy_stream, cuda_ctx_.router_done_event, 0));
-            expert_cache_.maybe_promote_to_vram(cuda_ctx_.copy_stream, eager ? 24 : 4, eager);
+            expert_cache_.maybe_promote_to_vram(cuda_ctx_.copy_stream, eager ? 64 : 4, eager);
         }
     }
 

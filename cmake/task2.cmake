@@ -1,6 +1,7 @@
 target_sources(q4_core PRIVATE
     src/core/thread_pool.cpp
     src/core/profiler.cpp
+    src/core/thermal.cpp
 )
 
 add_executable(test_thread_pool tests/test_thread_pool.cpp)
