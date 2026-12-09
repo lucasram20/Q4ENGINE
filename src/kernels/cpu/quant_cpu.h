@@ -1,0 +1,83 @@
+#pragma once
+
+#include "core/types.h"
+
+#include <cmath>
+#include <cstdint>
+#include <functional>
+
+namespace q4 {
+class ThreadPool;
+} // namespace q4
+
+namespace q4::cpu {
+
+enum class SimdBackend {
+    Scalar = 0,
+    AVX2   = 1,
+    AVX512 = 2,
+};
+
+// Exact GGML golden reference dequantization for:
+// F32, BF16, F16, Q4_0, Q8_0, Q4_K, IQ3_S, IQ4_XS.
+void dequant_row(GGMLType type, const void* src, float* dst, int cols);
+
+// Exact scalar golden dot product against FP32 x.
+float dot_row_scalar(GGMLType type, const void* w_row, const float* x, int cols);
+
+// Runtime CPUID-dispatched GEMV: y = W @ x (rows x cols).
+// Dispatch order: AVX-512F -> AVX2 -> scalar.
+void gemv_f32(GGMLType type, const void* W, int rows, int cols, const float* x, float* y,
+              ThreadPool* pool = nullptr);
+
+// Runtime CPUID-dispatched fused SwiGLU GEMV: y_swiglu = silu(W_gate @ x) * (W_up @ x).
+void gemv_dual_f32(GGMLType t_gate, const void* W_gate,
+                   GGMLType t_up, const void* W_up,
+                   int rows, int cols, const float* x, float* y_swiglu,
+                   ThreadPool* pool = nullptr);
+
+// Runtime CPUID detection & explicit backend entry points (for tests & diagnostics).
+SimdBackend active_simd_backend();
+bool cpu_has_avx2();
+bool cpu_has_avx512f();
+
+float dot_row_avx2(GGMLType type, const void* w_row, const float* x, int cols);
+
+void gemv_f32_scalar(GGMLType type, const void* W, int rows, int cols, const float* x, float* y,
+                     ThreadPool* pool = nullptr);
+void gemv_f32_avx2(GGMLType type, const void* W, int rows, int cols, const float* x, float* y,
+                   ThreadPool* pool = nullptr);
+
+void gemv_dual_f32_scalar(GGMLType t_gate, const void* W_gate,
+                          GGMLType t_up, const void* W_up,
+                          int rows, int cols, const float* x, float* y_swiglu,
+                          ThreadPool* pool = nullptr);
+void gemv_dual_f32_avx2(GGMLType t_gate, const void* W_gate,
+                        GGMLType t_up, const void* W_up,
+                        int rows, int cols, const float* x, float* y_swiglu,
+                        ThreadPool* pool = nullptr);
+
+namespace detail {
+// Shared row-tile scheduler across scalar, AVX2, and AVX-512 GEMV implementations.
+void run_row_tiles(int rows, ThreadPool* pool, const std::function<void(int r_begin, int r_end)>& fn);
+
+inline float silu_f32(float v) {
+    if (v < -88.0f) {
+        return 0.0f;
+    }
+    const double dv = static_cast<double>(v);
+    return static_cast<float>(dv / (1.0 + std::exp(-dv)));
+}
+
+inline void get_scale_min_k4(int j, const uint8_t* q, uint8_t& d, uint8_t& m) {
+    if (j < 4) {
+        d = static_cast<uint8_t>(q[j] & 63u);
+        m = static_cast<uint8_t>(q[j + 4] & 63u);
+    } else {
+        d = static_cast<uint8_t>((q[j + 4] & 0x0Fu) | ((q[j - 4] >> 6) << 4));
+        m = static_cast<uint8_t>((q[j + 4] >> 4) | ((q[j] >> 6) << 4));
+    }
+}
+} // namespace detail
+
+} // namespace q4::cpu
