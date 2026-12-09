@@ -10,6 +10,7 @@
 
 #include <algorithm>
 #include <chrono>
+#include <cstdio>
 #include <cstring>
 #include <functional>
 #include <limits>
@@ -227,12 +228,24 @@ void Qwen4Model::unload() {
         emb_lru_.clear();
         emb_map_.clear();
     }
+    h_output_weight_.clear();
+    h_output_weight_.shrink_to_fit();
+    h_lm_head_in_.clear();
+    h_lm_head_in_.shrink_to_fit();
     h_tok_emb_.clear();
     h_tok_emb_.shrink_to_fit();
     h_pe_.clear();
     h_pe_.shrink_to_fit();
     h_miss_ids_.clear();
     h_miss_weights_.clear();
+    vram_views_.clear();
+    vram_weights_.clear();
+    decode_miss_ids_.clear();
+    decode_miss_weights_.clear();
+    router_pack_ids_off_ = 0;
+    router_pack_h_off_ = 0;
+    mailbox_slot_d2h_bytes_ = 0;
+    mailbox_slot_stride_ = 0;
 
     store_.close();
     gguf_ = GGUFReader{};
@@ -241,6 +254,7 @@ void Qwen4Model::unload() {
     plan_ = MemoryPlan{};
     model_path_.clear();
     token_counter_ = 0;
+    use_cpu_vnni_ = false;
     profiler_.reset();
 }
 
@@ -249,8 +263,12 @@ Status Qwen4Model::load(const std::wstring& gguf_path,
                         size_t ram_budget_mb,
                         size_t vram_reserve_mb,
                         bool enable_mtp,
-                        int threads) {
+                        int threads,
+                        bool use_mmap_experts,
+                        bool force_lm_head_cpu,
+                        bool use_cpu_vnni) {
     unload();
+    use_cpu_vnni_ = use_cpu_vnni;
 
     auto fail = [this](Status st) -> Status {
         unload();
@@ -276,7 +294,8 @@ Status Qwen4Model::load(const std::wstring& gguf_path,
         return fail(st);
     }
 
-    if (!(st = plan_memory_budgets(gguf_, cfg_, max_ctx, ram_budget_mb, vram_reserve_mb, enable_mtp, plan_)).is_ok()) {
+    if (!(st = plan_memory_budgets(gguf_, cfg_, max_ctx, ram_budget_mb, vram_reserve_mb,
+                                   enable_mtp, plan_, force_lm_head_cpu)).is_ok()) {
         return fail(st);
     }
 
@@ -439,11 +458,18 @@ Status Qwen4Model::load(const std::wstring& gguf_path,
         }
     }
 
+    output_weight_bytes_ = static_cast<size_t>(out_t->n_bytes);
     if (plan_.lm_head_on_gpu) {
-        output_weight_bytes_ = static_cast<size_t>(out_t->n_bytes);
         if (cudaMalloc(&d_output_weight_, output_weight_bytes_) != cudaSuccess) {
             return fail(Status::error("cudaMalloc failed for d_output_weight_"));
         }
+    } else {
+        h_output_weight_.resize(output_weight_bytes_);
+        st = store_.read_sync(out_t->file_offset, output_weight_bytes_, h_output_weight_.data());
+        if (!st.is_ok()) {
+            return fail(st);
+        }
+        h_lm_head_in_.assign(static_cast<size_t>(kChunkSize) * static_cast<size_t>(cfg_.dim), 0.0f);
     }
 
     // Stream all dense weights from NvmeStore through ONE reusable <=32 MiB staging buffer (16 MiB).
@@ -553,6 +579,13 @@ Status Qwen4Model::load(const std::wstring& gguf_path,
 
         const size_t seq_work_bytes = std::max(gdn_bytes, attn_bytes);
         const size_t ff_max = static_cast<size_t>(std::max(cfg_.ff_exp, cfg_.ff_shexp));
+        const size_t K = static_cast<size_t>(cfg_.n_expert_used);
+
+        // Pack (exp_weights, exp_ids, h) contiguously so router D2H is ONE cudaMemcpyAsync.
+        const size_t pack_w_bytes = align_up(cs * K * sizeof(float), kGpuAlign);
+        const size_t pack_ids_bytes = align_up(cs * K * sizeof(uint16_t), kGpuAlign);
+        router_pack_ids_off_ = pack_w_bytes;
+        router_pack_h_off_ = pack_w_bytes + pack_ids_bytes;
 
         size_t off = 0;
         const size_t off_res = off; off += align_up(cs * HD * sizeof(float), kGpuAlign);
@@ -561,12 +594,14 @@ Status Qwen4Model::load(const std::wstring& gguf_path,
         const size_t off_lo_inj = off; off += align_up(cs * (hc_lr + hc) * sizeof(float), kGpuAlign);
         const size_t off_lo_packed = off; off += align_up(cs * hc_lr * sizeof(float), kGpuAlign);
         const size_t off_inj = off; off += align_up(cs * hc * sizeof(float), kGpuAlign);
-        const size_t off_h = off; off += align_up(cs * D * sizeof(float), kGpuAlign);
+        const size_t off_router_pack = off;
+        const size_t off_exp_weights = off_router_pack;
+        const size_t off_exp_ids = off_router_pack + router_pack_ids_off_;
+        const size_t off_h = off_router_pack + router_pack_h_off_;
+        off += router_pack_h_off_ + align_up(cs * D * sizeof(float), kGpuAlign);
         const size_t off_block_out = off; off += align_up(cs * D * sizeof(float), kGpuAlign);
         const size_t off_pe = off; off += align_up(cs * ple_E * sizeof(float), kGpuAlign);
         const size_t off_seq_work = off; off += align_up(seq_work_bytes, kGpuAlign);
-        const size_t off_exp_ids = off; off += align_up(cs * static_cast<size_t>(cfg_.n_expert_used) * sizeof(uint16_t), kGpuAlign);
-        const size_t off_exp_weights = off; off += align_up(cs * static_cast<size_t>(cfg_.n_expert_used) * sizeof(float), kGpuAlign);
         const size_t off_moe_scratch = off; off += align_up(2ULL * cs * ff_max * sizeof(float), kGpuAlign);
         const size_t off_cpu_accum = off; off += align_up(cs * D * sizeof(float), kGpuAlign);
         size_t off_logits = 0;
@@ -579,6 +614,7 @@ Status Qwen4Model::load(const std::wstring& gguf_path,
         if (cudaMalloc(&d_scratch_arena_, scratch_arena_bytes_) != cudaSuccess) {
             return fail(Status::error("cudaMalloc failed for d_scratch_arena_"));
         }
+        Q4_CUDA_CHECK(cudaMemset(d_scratch_arena_, 0, scratch_arena_bytes_));
         auto* sb = static_cast<uint8_t*>(d_scratch_arena_);
         scratch_.res = reinterpret_cast<float*>(sb + off_res);
         scratch_.xn = reinterpret_cast<float*>(sb + off_xn);
@@ -595,6 +631,12 @@ Status Qwen4Model::load(const std::wstring& gguf_path,
         scratch_.moe_scratch = reinterpret_cast<float*>(sb + off_moe_scratch);
         scratch_.cpu_accum = reinterpret_cast<float*>(sb + off_cpu_accum);
         scratch_.logits = plan_.lm_head_on_gpu ? reinterpret_cast<float*>(sb + off_logits) : nullptr;
+
+        mailbox_slot_d2h_bytes_ = align_up(router_pack_h_off_ + cs * D * sizeof(float), 64ULL);
+        mailbox_slot_stride_ = mailbox_slot_d2h_bytes_ + align_up(cs * D * sizeof(float), 64ULL);
+        if (2ULL * mailbox_slot_stride_ > cuda_ctx_.pinned_mailbox_bytes) {
+            return fail(Status::error("Pinned mailbox too small for double-buffered router pack"));
+        }
     }
 
     // Clamp Tier-1 hot-expert VRAM against actual free VRAM remaining after dense+scratch,
@@ -604,7 +646,8 @@ Status Qwen4Model::load(const std::wstring& gguf_path,
         size_t free_now = 0;
         size_t total_now = 0;
         if (cudaMemGetInfo(&free_now, &total_now) == cudaSuccess) {
-            const size_t reserve_bytes = std::max<size_t>(vram_reserve_mb, 256ULL) * kMiB;
+            // Preserve >= 576 MiB WDDM headroom so GPU hot-expert promotion never induces PCIe paging.
+            const size_t reserve_bytes = std::max<size_t>(vram_reserve_mb, 576ULL) * kMiB;
             const size_t kv_est = compute_kv_state_est_bytes(cfg_, plan_.effective_ctx, plan_.mtp_dense_on_gpu);
             const size_t mtp_est = plan_.mtp_dense_on_gpu ? compute_mtp_dense_bytes(gguf_, cfg_) : 0ULL;
             const size_t safety = 8ULL * kMiB;
@@ -614,10 +657,28 @@ Status Qwen4Model::load(const std::wstring& gguf_path,
         }
     }
 
-    if (!(st = expert_cache_.init(gguf_, cfg_, &store_, hot_vram_bytes, plan_.ram_arena_bytes)).is_ok()) {
+    if (!(st = expert_cache_.init(gguf_, cfg_, &store_, hot_vram_bytes, plan_.ram_arena_bytes,
+                                  use_mmap_experts, gguf_path)).is_ok()) {
         return fail(st);
     }
-    plan_.vram_hot_expert_bytes = expert_cache_.vram_cache_bytes();
+    const size_t actual_vram_bytes = expert_cache_.vram_cache_bytes();
+    const size_t actual_vram_slots =
+        (expert_cache_.trunk_slot_bytes() > 0) ? (actual_vram_bytes / expert_cache_.trunk_slot_bytes()) : 0ULL;
+    if (actual_vram_bytes != plan_.vram_hot_expert_bytes) {
+        plan_.vram_hot_expert_bytes = actual_vram_bytes;
+        plan_.vram_hot_expert_slots = actual_vram_slots;
+        const size_t pos = plan_.summary.find("hot_experts=");
+        const size_t end_pos = (pos != std::string::npos) ? plan_.summary.find(", RAM arena=", pos) : std::string::npos;
+        if (pos != std::string::npos && end_pos != std::string::npos) {
+            char hot_buf[128];
+            std::snprintf(hot_buf, sizeof(hot_buf),
+                          "hot_experts=%.1f MiB (%zu trunk slots @ %.2f MiB)",
+                          static_cast<double>(actual_vram_bytes) / static_cast<double>(kMiB),
+                          actual_vram_slots,
+                          static_cast<double>(expert_cache_.trunk_slot_bytes()) / static_cast<double>(kMiB));
+            plan_.summary.replace(pos, end_pos - pos, hot_buf);
+        }
+    }
 
     // Keep checkpoint in <=64 MiB pinned host memory so MtpDrafter's ~52.5 MiB VRAM budget is never squeezed.
     if (!(st = kv_state_.allocate(cfg_, plan_.effective_ctx, plan_.mtp_dense_on_gpu, /*force_host_checkpoint=*/true)).is_ok()) {
@@ -636,6 +697,10 @@ Status Qwen4Model::load(const std::wstring& gguf_path,
     h_pe_.assign(static_cast<size_t>(kChunkSize) * 16ULL * static_cast<size_t>(cfg_.ple_dim), 0.0f);
     h_miss_ids_.assign(static_cast<size_t>(kChunkSize) * static_cast<size_t>(cfg_.n_expert_used), 0);
     h_miss_weights_.assign(static_cast<size_t>(kChunkSize) * static_cast<size_t>(cfg_.n_expert_used), 0.0f);
+    vram_views_.reserve(static_cast<size_t>(cfg_.n_expert_used));
+    vram_weights_.reserve(static_cast<size_t>(cfg_.n_expert_used));
+    decode_miss_ids_.reserve(static_cast<size_t>(cfg_.n_expert_used));
+    decode_miss_weights_.reserve(static_cast<size_t>(cfg_.n_expert_used));
 
     start_ple_worker();
     profiler_.reset();
@@ -677,6 +742,40 @@ Status Qwen4Model::lookup_token_embeddings_batch(const int32_t* tokens, int n, f
         if (tokens[t] < 0 || tokens[t] >= cfg_.vocab_size) {
             return Status::error("Token id out of vocabulary range: " + std::to_string(tokens[t]));
         }
+    }
+
+    if (n == 1) {
+        const int32_t tid = tokens[0];
+        {
+            std::lock_guard<std::mutex> lk(emb_cache_mu_);
+            auto it = emb_map_.find(tid);
+            if (it != emb_map_.end()) {
+                emb_lru_.splice(emb_lru_.begin(), emb_lru_, it->second.first);
+                cpu::dequant_row(t_tok_embd_, it->second.second.data(), out_emb, cfg_.dim);
+                return Status::ok();
+            }
+        }
+        std::vector<uint8_t> row_raw(tok_embd_row_bytes_);
+        Status st = store_.read_sync(
+            tok_embd_offset_ + static_cast<uint64_t>(tid) * static_cast<uint64_t>(tok_embd_row_bytes_),
+            tok_embd_row_bytes_, row_raw.data());
+        if (!st.is_ok()) {
+            return st;
+        }
+        cpu::dequant_row(t_tok_embd_, row_raw.data(), out_emb, cfg_.dim);
+        {
+            std::lock_guard<std::mutex> lk(emb_cache_mu_);
+            if (emb_map_.find(tid) == emb_map_.end()) {
+                if (emb_map_.size() >= kMaxEmbCacheRows && !emb_lru_.empty()) {
+                    const int32_t evict_id = emb_lru_.back();
+                    emb_lru_.pop_back();
+                    emb_map_.erase(evict_id);
+                }
+                emb_lru_.push_front(tid);
+                emb_map_.emplace(tid, std::make_pair(emb_lru_.begin(), std::move(row_raw)));
+            }
+        }
+        return Status::ok();
     }
 
     const size_t dim_u = static_cast<size_t>(cfg_.dim);
@@ -797,15 +896,30 @@ Status Qwen4Model::compute_lm_head_batch(const float* d_h_batch,
         return Status::ok();
     }
 
-    // Streamed CPU fallback when VRAM is too tight to hold output.weight.
-    std::vector<float> h_host(static_cast<size_t>(n) * static_cast<size_t>(D));
-    Q4_CUDA_CHECK(cudaMemcpyAsync(h_host.data(), d_h_batch,
-                                  h_host.size() * sizeof(float), cudaMemcpyDeviceToHost, s));
+    // Fast VNNI CPU fallback when output.weight is resident on CPU (--lm-head-cpu or tight VRAM).
+    const size_t in_needed = static_cast<size_t>(n) * static_cast<size_t>(D);
+    if (h_lm_head_in_.size() < in_needed) {
+        h_lm_head_in_.resize(in_needed);
+    }
+    Q4_CUDA_CHECK(cudaMemcpyAsync(h_lm_head_in_.data(), d_h_batch,
+                                  in_needed * sizeof(float), cudaMemcpyDeviceToHost, s));
     Q4_CUDA_CHECK(cudaStreamSynchronize(s));
 
+    if (!h_output_weight_.empty()) {
+        if (n == 1) {
+            cpu::gemv_f32(t_output_, h_output_weight_.data(), V, D,
+                          h_lm_head_in_.data(), out_logits_host, pool_.get());
+        } else {
+            cpu::gemm_f32(t_output_, h_output_weight_.data(), V, D,
+                          h_lm_head_in_.data(), n, out_logits_host, pool_.get());
+        }
+        return Status::ok();
+    }
+
     constexpr int kSlabRows = 4096;
-    std::vector<uint8_t> slab(static_cast<size_t>(std::min(kSlabRows, V)) * output_row_bytes_);
-    std::vector<float> slab_out(static_cast<size_t>(std::min(kSlabRows, V)));
+    const int max_slab_rows = std::min(kSlabRows, V);
+    std::vector<uint8_t> slab(static_cast<size_t>(max_slab_rows) * output_row_bytes_);
+    std::vector<float> slab_out(static_cast<size_t>(n) * static_cast<size_t>(max_slab_rows));
 
     for (int r0 = 0; r0 < V; r0 += kSlabRows) {
         const int rows_now = std::min(kSlabRows, V - r0);
@@ -817,13 +931,20 @@ Status Qwen4Model::compute_lm_head_batch(const float* d_h_batch,
         if (!rst.is_ok()) {
             return rst;
         }
-        for (int t = 0; t < n; ++t) {
+        if (n == 1) {
             cpu::gemv_f32(t_output_, slab.data(), rows_now, D,
-                          h_host.data() + static_cast<size_t>(t) * static_cast<size_t>(D),
-                          slab_out.data(), pool_.get());
-            std::memcpy(out_logits_host + static_cast<size_t>(t) * static_cast<size_t>(V) + r0,
+                          h_lm_head_in_.data(), slab_out.data(), pool_.get());
+            std::memcpy(out_logits_host + r0,
                         slab_out.data(),
                         static_cast<size_t>(rows_now) * sizeof(float));
+        } else {
+            cpu::gemm_f32(t_output_, slab.data(), rows_now, D,
+                          h_lm_head_in_.data(), n, slab_out.data(), pool_.get());
+            for (int t = 0; t < n; ++t) {
+                std::memcpy(out_logits_host + static_cast<size_t>(t) * static_cast<size_t>(V) + r0,
+                            slab_out.data() + static_cast<size_t>(t) * static_cast<size_t>(rows_now),
+                            static_cast<size_t>(rows_now) * sizeof(float));
+            }
         }
     }
     return Status::ok();
@@ -955,21 +1076,7 @@ Status Qwen4Model::run_chunk(const int32_t* chunk_tokens,
         align_up(cs * sizeof(int32_t), kGpuAlign));
 
     // Double-buffered pinned mailbox slots so layer l+1 never races with layer l H2D copy.
-    const size_t slot_ids_bytes = align_up(static_cast<size_t>(kChunkSize) * static_cast<size_t>(K) * sizeof(uint16_t), 64ULL);
-    const size_t slot_w_bytes = align_up(static_cast<size_t>(kChunkSize) * static_cast<size_t>(K) * sizeof(float), 64ULL);
-    const size_t slot_h_bytes = align_up(static_cast<size_t>(kChunkSize) * static_cast<size_t>(D) * sizeof(float), 64ULL);
-    const size_t slot_stride = slot_ids_bytes + slot_w_bytes + 2ULL * slot_h_bytes;
     auto* mailbox_base = static_cast<uint8_t*>(cuda_ctx_.pinned_mailbox);
-
-    std::vector<ExpertView> vram_views;
-    std::vector<float> vram_weights;
-    vram_views.reserve(static_cast<size_t>(K));
-    vram_weights.reserve(static_cast<size_t>(K));
-
-    std::vector<uint16_t> decode_miss_ids;
-    std::vector<float> decode_miss_weights;
-    decode_miss_ids.reserve(static_cast<size_t>(K));
-    decode_miss_weights.reserve(static_cast<size_t>(K));
 
     for (int l = 0; l < cfg_.n_layers; ++l) {
         const LayerGpuWeights& lw = layers_[static_cast<size_t>(l)];
@@ -1070,24 +1177,16 @@ Status Qwen4Model::run_chunk(const int32_t* chunk_tokens,
                               scratch_.exp_ids, scratch_.exp_weights,
                               n, cfg_.n_expert, K, s);
 
-        uint8_t* mbox = mailbox_base + static_cast<size_t>(l & 1) * slot_stride;
-        auto* h_ids = reinterpret_cast<uint16_t*>(mbox);
-        auto* h_weights = reinterpret_cast<float*>(mbox + slot_ids_bytes);
-        auto* h_in = reinterpret_cast<float*>(mbox + slot_ids_bytes + slot_w_bytes);
-        auto* h_cpu_accum = reinterpret_cast<float*>(mbox + slot_ids_bytes + slot_w_bytes + slot_h_bytes);
+        uint8_t* mbox = mailbox_base + static_cast<size_t>(l & 1) * mailbox_slot_stride_;
+        auto* h_weights = reinterpret_cast<float*>(mbox);
+        auto* h_ids = reinterpret_cast<uint16_t*>(mbox + router_pack_ids_off_);
+        auto* h_in = reinterpret_cast<float*>(mbox + router_pack_h_off_);
+        auto* h_cpu_accum = reinterpret_cast<float*>(mbox + mailbox_slot_d2h_bytes_);
 
+        const size_t d2h_bytes =
+            router_pack_h_off_ + static_cast<size_t>(n) * static_cast<size_t>(D) * sizeof(float);
         Q4_CUDA_CHECK(cudaMemcpyAsync(
-            h_ids, scratch_.exp_ids,
-            static_cast<size_t>(n) * static_cast<size_t>(K) * sizeof(uint16_t),
-            cudaMemcpyDeviceToHost, s));
-        Q4_CUDA_CHECK(cudaMemcpyAsync(
-            h_weights, scratch_.exp_weights,
-            static_cast<size_t>(n) * static_cast<size_t>(K) * sizeof(float),
-            cudaMemcpyDeviceToHost, s));
-        Q4_CUDA_CHECK(cudaMemcpyAsync(
-            h_in, scratch_.h,
-            static_cast<size_t>(n) * static_cast<size_t>(D) * sizeof(float),
-            cudaMemcpyDeviceToHost, s));
+            mbox, scratch_.exp_weights, d2h_bytes, cudaMemcpyDeviceToHost, s));
         Q4_CUDA_CHECK(cudaEventRecord(cuda_ctx_.router_done_event, s));
 
         // Immediately schedule shared expert on GPU compute_stream while router D2H completes.
@@ -1106,10 +1205,10 @@ Status Qwen4Model::run_chunk(const int32_t* chunk_tokens,
 
         const uint16_t layer_u16 = static_cast<uint16_t>(l);
         if (n == 1) {
-            vram_views.clear();
-            vram_weights.clear();
-            decode_miss_ids.clear();
-            decode_miss_weights.clear();
+            vram_views_.clear();
+            vram_weights_.clear();
+            decode_miss_ids_.clear();
+            decode_miss_weights_.clear();
 
             for (int k = 0; k < K; ++k) {
                 const uint16_t eid = h_ids[k];
@@ -1117,28 +1216,28 @@ Status Qwen4Model::run_chunk(const int32_t* chunk_tokens,
                 ExpertView ev;
                 if (expert_cache_.get_vram_expert(layer_u16, eid, ev)) {
                     profiler_.record_expert_access(1);
-                    vram_views.push_back(ev);
-                    vram_weights.push_back(w);
+                    vram_views_.push_back(ev);
+                    vram_weights_.push_back(w);
                 } else {
-                    decode_miss_ids.push_back(eid);
-                    decode_miss_weights.push_back(w);
+                    decode_miss_ids_.push_back(eid);
+                    decode_miss_weights_.push_back(w);
                 }
             }
 
-            if (!vram_views.empty()) {
+            if (!vram_views_.empty()) {
                 cuda::moe_vram_experts_add(
-                    scratch_.h, vram_views.data(), vram_weights.data(),
-                    static_cast<int>(vram_views.size()),
+                    scratch_.h, vram_views_.data(), vram_weights_.data(),
+                    static_cast<int>(vram_views_.size()),
                     scratch_.block_out, scratch_.moe_scratch, D, cfg_.ff_exp, s);
             }
 
-            if (!decode_miss_ids.empty()) {
+            if (!decode_miss_ids_.empty()) {
                 const auto t_cpu = std::chrono::steady_clock::now();
                 st = cpu::moe_run_cpu_experts(
                     layer_u16, h_in,
-                    decode_miss_ids.data(), decode_miss_weights.data(),
-                    static_cast<int>(decode_miss_ids.size()),
-                    expert_cache_, *pool_, &profiler_, h_cpu_accum, D, cfg_.ff_exp);
+                    decode_miss_ids_.data(), decode_miss_weights_.data(),
+                    static_cast<int>(decode_miss_ids_.size()),
+                    expert_cache_, *pool_, &profiler_, h_cpu_accum, D, cfg_.ff_exp, use_cpu_vnni_);
                 profiler_.record_stage(Stage::MOE_CPU, elapsed_ms(t_cpu));
                 if (!st.is_ok()) {
                     return st;
@@ -1152,8 +1251,8 @@ Status Qwen4Model::run_chunk(const int32_t* chunk_tokens,
         } else {
             bool any_cpu_miss = false;
             for (int t = 0; t < n; ++t) {
-                vram_views.clear();
-                vram_weights.clear();
+                vram_views_.clear();
+                vram_weights_.clear();
                 for (int k = 0; k < K; ++k) {
                     const size_t idx = static_cast<size_t>(t) * static_cast<size_t>(K) + static_cast<size_t>(k);
                     const uint16_t eid = h_ids[idx];
@@ -1161,8 +1260,8 @@ Status Qwen4Model::run_chunk(const int32_t* chunk_tokens,
                     ExpertView ev;
                     if (expert_cache_.get_vram_expert(layer_u16, eid, ev)) {
                         profiler_.record_expert_access(1);
-                        vram_views.push_back(ev);
-                        vram_weights.push_back(w);
+                        vram_views_.push_back(ev);
+                        vram_weights_.push_back(w);
                         h_miss_ids_[idx] = cpu::kSkipExpertId;
                         h_miss_weights_[idx] = 0.0f;
                     } else {
@@ -1171,11 +1270,11 @@ Status Qwen4Model::run_chunk(const int32_t* chunk_tokens,
                         any_cpu_miss = true;
                     }
                 }
-                if (!vram_views.empty()) {
+                if (!vram_views_.empty()) {
                     cuda::moe_vram_experts_add(
                         scratch_.h + static_cast<size_t>(t) * static_cast<size_t>(D),
-                        vram_views.data(), vram_weights.data(),
-                        static_cast<int>(vram_views.size()),
+                        vram_views_.data(), vram_weights_.data(),
+                        static_cast<int>(vram_views_.size()),
                         scratch_.block_out + static_cast<size_t>(t) * static_cast<size_t>(D),
                         scratch_.moe_scratch, D, cfg_.ff_exp, s);
                 }
@@ -1187,7 +1286,7 @@ Status Qwen4Model::run_chunk(const int32_t* chunk_tokens,
                     layer_u16, h_in,
                     h_miss_ids_.data(), h_miss_weights_.data(),
                     n, K,
-                    expert_cache_, *pool_, &profiler_, h_cpu_accum, D, cfg_.ff_exp);
+                    expert_cache_, *pool_, &profiler_, h_cpu_accum, D, cfg_.ff_exp, use_cpu_vnni_);
                 profiler_.record_stage(Stage::MOE_CPU, elapsed_ms(t_cpu));
                 if (!st.is_ok()) {
                     return st;
@@ -1254,13 +1353,17 @@ Status Qwen4Model::run_chunk(const int32_t* chunk_tokens,
         }
     }
 
-    // Periodically promote hottest Tier-2 RAM experts into Tier-1 VRAM off the critical path.
+    // Eagerly fill Tier-1 VRAM slots after every prefill chunk and decode/verify step
+    // until full, then promote hottest Tier-2 experts periodically in steady state.
     token_counter_ += static_cast<uint64_t>(n);
-    if (expert_cache_.vram_slot_count() > 0 && (n > 1 || (token_counter_ % 4ULL) == 0ULL)) {
-        // Ensure copy_stream waits until compute_stream finishes reading all Tier-1 slots in this chunk.
-        Q4_CUDA_CHECK(cudaEventRecord(cuda_ctx_.router_done_event, s));
-        Q4_CUDA_CHECK(cudaStreamWaitEvent(cuda_ctx_.copy_stream, cuda_ctx_.router_done_event, 0));
-        expert_cache_.maybe_promote_to_vram(cuda_ctx_.copy_stream, 4);
+    if (expert_cache_.vram_slot_count() > 0) {
+        const bool eager = expert_cache_.has_empty_vram_slots();
+        if (eager || n > 1 || (token_counter_ % 4ULL) == 0ULL) {
+            // Ensure copy_stream waits until compute_stream finishes reading all Tier-1 slots in this chunk.
+            Q4_CUDA_CHECK(cudaEventRecord(cuda_ctx_.router_done_event, s));
+            Q4_CUDA_CHECK(cudaStreamWaitEvent(cuda_ctx_.copy_stream, cuda_ctx_.router_done_event, 0));
+            expert_cache_.maybe_promote_to_vram(cuda_ctx_.copy_stream, eager ? 24 : 4, eager);
+        }
     }
 
     return Status::ok();

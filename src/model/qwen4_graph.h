@@ -50,7 +50,10 @@ public:
                 size_t ram_budget_mb = 0,
                 size_t vram_reserve_mb = 256,
                 bool enable_mtp = true,
-                int threads = 8);
+                int threads = 8,
+                bool use_mmap_experts = true,
+                bool force_lm_head_cpu = false,
+                bool use_cpu_vnni = false);
 
     /// Releases all GPU/CPU resources and closes backing stores.
     void unload();
@@ -96,6 +99,7 @@ public:
     Profiler& profiler() { return profiler_; }
     cuda::CudaContext& cuda_ctx() { return cuda_ctx_; }
     const std::wstring& model_path() const { return model_path_; }
+    bool use_cpu_vnni() const { return use_cpu_vnni_; }
 
 private:
     struct LayerGpuWeights {
@@ -263,11 +267,23 @@ private:
     static constexpr size_t kMaxEmbCacheRows = 4096;
 
     // Host scratch buffers reused across calls.
+    std::vector<uint8_t> h_output_weight_;
+    mutable std::vector<float> h_lm_head_in_;
     std::vector<float> h_tok_emb_;
     std::vector<float> h_pe_;
     std::vector<uint16_t> h_miss_ids_;
     std::vector<float> h_miss_weights_;
+    std::vector<ExpertView> vram_views_;
+    std::vector<float> vram_weights_;
+    std::vector<uint16_t> decode_miss_ids_;
+    std::vector<float> decode_miss_weights_;
     mutable std::mutex lm_head_mu_;
+
+    // Fused router D2H packing offsets inside scratch arena and pinned mailbox.
+    size_t router_pack_ids_off_ = 0;
+    size_t router_pack_h_off_ = 0;
+    size_t mailbox_slot_d2h_bytes_ = 0;
+    size_t mailbox_slot_stride_ = 0;
 
     // Persistent background PLE prefetch worker overlapped with blk.0.
     std::thread ple_worker_;
@@ -281,6 +297,7 @@ private:
     Status ple_job_status_ = Status::ok();
 
     uint64_t token_counter_ = 0;
+    bool use_cpu_vnni_ = false;
 };
 
 } // namespace q4

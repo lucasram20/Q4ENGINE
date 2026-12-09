@@ -170,6 +170,14 @@ void MtpDrafter::unload() {
     d_ids_ = nullptr;
     d_weights_top_ = nullptr;
 
+    router_pack_ids_off_ = 0;
+    router_pack_h_off_ = 0;
+    mailbox_cpu_out_off_ = 0;
+
+    vram_views_.clear();
+    vram_weights_.clear();
+    miss_ids_.clear();
+    miss_weights_.clear();
     host_emb_.clear();
     draft_logits_.clear();
     verify_logits_.clear();
@@ -373,6 +381,13 @@ Status MtpDrafter::load(Qwen4Model& model) {
     const size_t ix_k_dim = static_cast<size_t>(cfg.idx_dim);
     const size_t qsa_sel_stride = static_cast<size_t>(cfg.qsa_topk + cfg.qsa_kpool);
     const size_t ff_max = static_cast<size_t>((std::max)(cfg.ff_exp, cfg.ff_shexp));
+    const size_t top_k_u = static_cast<size_t>(cfg.n_expert_used);
+
+    const size_t pack_w_bytes = align_up_sz(top_k_u * sizeof(float), kAlignBytes);
+    const size_t pack_ids_bytes = align_up_sz(top_k_u * sizeof(uint16_t), kAlignBytes);
+    router_pack_ids_off_ = pack_w_bytes;
+    router_pack_h_off_ = pack_w_bytes + pack_ids_bytes;
+    mailbox_cpu_out_off_ = router_pack_h_off_ + align_up_sz(D * sizeof(float), kAlignBytes);
 
     auto layout_scratch = [&](uint8_t* base) -> size_t {
         size_t cur = 0;
@@ -388,6 +403,9 @@ Status MtpDrafter::load(Qwen4Model& model) {
         d_inj_raw_ = carve_scratch<float>(base, hc, cur);
         d_inj_ = carve_scratch<float>(base, hc, cur);
         d_gate_ = carve_scratch<float>(base, hc_dim, cur);
+        // Contiguous router D2H pack: [d_weights_top_ | d_ids_ | d_h_].
+        d_weights_top_ = carve_scratch<float>(base, top_k_u, cur);
+        d_ids_ = carve_scratch<uint16_t>(base, top_k_u, cur);
         d_h_ = carve_scratch<float>(base, D, cur);
         d_q_gated_ = carve_scratch<float>(base, q_gated_dim, cur);
         d_k_ = carve_scratch<float>(base, kv_dim, cur);
@@ -401,8 +419,6 @@ Status MtpDrafter::load(Qwen4Model& model) {
         d_moe_out_ = carve_scratch<float>(base, D, cur);
         d_cpu_moe_out_ = carve_scratch<float>(base, D, cur);
         d_scratch_ff_ = carve_scratch<float>(base, 2ULL * ff_max, cur);
-        d_ids_ = carve_scratch<uint16_t>(base, static_cast<size_t>(cfg.n_expert_used), cur);
-        d_weights_top_ = carve_scratch<float>(base, static_cast<size_t>(cfg.n_expert_used), cur);
         return cur;
     };
 
@@ -431,6 +447,10 @@ Status MtpDrafter::load(Qwen4Model& model) {
         }
     }
 
+    vram_views_.reserve(top_k_u);
+    vram_weights_.reserve(top_k_u);
+    miss_ids_.reserve(top_k_u);
+    miss_weights_.reserve(top_k_u);
     host_emb_.resize(D);
     draft_logits_.resize(static_cast<size_t>(cfg.vocab_size));
     verify_logits_.resize(3ULL * static_cast<size_t>(cfg.vocab_size));
@@ -593,19 +613,13 @@ Status MtpDrafter::run_blk40_token(Qwen4Model& model,
     uint8_t* mailbox_base = (h_fallback_mailbox_ != nullptr)
                                 ? static_cast<uint8_t*>(h_fallback_mailbox_)
                                 : static_cast<uint8_t*>(model.cuda_ctx().pinned_mailbox);
-    auto* h_ids = reinterpret_cast<uint16_t*>(mailbox_base);
-    auto* h_weights = reinterpret_cast<float*>(mailbox_base + 256);
-    auto* h_in = reinterpret_cast<float*>(mailbox_base + 512);
-    auto* h_cpu_out = reinterpret_cast<float*>(mailbox_base + 512 + align_up_sz(static_cast<size_t>(D) * sizeof(float), kAlignBytes));
+    auto* h_weights = reinterpret_cast<float*>(mailbox_base);
+    auto* h_ids = reinterpret_cast<uint16_t*>(mailbox_base + router_pack_ids_off_);
+    auto* h_in = reinterpret_cast<float*>(mailbox_base + router_pack_h_off_);
+    auto* h_cpu_out = reinterpret_cast<float*>(mailbox_base + mailbox_cpu_out_off_);
 
-    Q4_CUDA_CHECK(cudaMemcpyAsync(h_ids, d_ids_,
-                                  static_cast<size_t>(top_k) * sizeof(uint16_t),
-                                  cudaMemcpyDeviceToHost, s));
-    Q4_CUDA_CHECK(cudaMemcpyAsync(h_weights, d_weights_top_,
-                                  static_cast<size_t>(top_k) * sizeof(float),
-                                  cudaMemcpyDeviceToHost, s));
-    Q4_CUDA_CHECK(cudaMemcpyAsync(h_in, d_h_,
-                                  static_cast<size_t>(D) * sizeof(float),
+    const size_t d2h_bytes = router_pack_h_off_ + static_cast<size_t>(D) * sizeof(float);
+    Q4_CUDA_CHECK(cudaMemcpyAsync(mailbox_base, d_weights_top_, d2h_bytes,
                                   cudaMemcpyDeviceToHost, s));
     if (model.cuda_ctx().router_done_event != nullptr) {
         Q4_CUDA_CHECK(cudaEventRecord(model.cuda_ctx().router_done_event, s));
@@ -623,14 +637,10 @@ Status MtpDrafter::run_blk40_token(Qwen4Model& model,
         Q4_CUDA_CHECK(cudaStreamSynchronize(s));
     }
 
-    std::vector<ExpertView> vram_views;
-    std::vector<float> vram_weights;
-    std::vector<uint16_t> miss_ids;
-    std::vector<float> miss_weights;
-    vram_views.reserve(static_cast<size_t>(top_k));
-    vram_weights.reserve(static_cast<size_t>(top_k));
-    miss_ids.reserve(static_cast<size_t>(top_k));
-    miss_weights.reserve(static_cast<size_t>(top_k));
+    vram_views_.clear();
+    vram_weights_.clear();
+    miss_ids_.clear();
+    miss_weights_.clear();
 
     ExpertCache& ec = model.expert_cache();
     const uint16_t layer_id = static_cast<uint16_t>(mtp_layer_idx_);
@@ -638,27 +648,27 @@ Status MtpDrafter::run_blk40_token(Qwen4Model& model,
         ExpertView ev;
         if (ec.get_vram_expert(layer_id, h_ids[i], ev)) {
             model.profiler().record_expert_access(1);
-            vram_views.push_back(ev);
-            vram_weights.push_back(h_weights[i]);
+            vram_views_.push_back(ev);
+            vram_weights_.push_back(h_weights[i]);
         } else {
-            miss_ids.push_back(h_ids[i]);
-            miss_weights.push_back(h_weights[i]);
+            miss_ids_.push_back(h_ids[i]);
+            miss_weights_.push_back(h_weights[i]);
         }
     }
 
-    if (!vram_views.empty()) {
+    if (!vram_views_.empty()) {
         cuda::moe_vram_experts_add(
-            d_h_, vram_views.data(), vram_weights.data(),
-            static_cast<int>(vram_views.size()),
+            d_h_, vram_views_.data(), vram_weights_.data(),
+            static_cast<int>(vram_views_.size()),
             d_moe_out_, d_scratch_ff_, D, cfg.ff_exp, s);
     }
 
-    if (!miss_ids.empty()) {
+    if (!miss_ids_.empty()) {
         st = cpu::moe_run_cpu_experts(
-            layer_id, h_in, miss_ids.data(), miss_weights.data(),
-            static_cast<int>(miss_ids.size()),
+            layer_id, h_in, miss_ids_.data(), miss_weights_.data(),
+            static_cast<int>(miss_ids_.size()),
             ec, model.thread_pool(), &model.profiler(),
-            h_cpu_out, D, cfg.ff_exp);
+            h_cpu_out, D, cfg.ff_exp, model.use_cpu_vnni());
         if (!st.is_ok()) {
             return st;
         }

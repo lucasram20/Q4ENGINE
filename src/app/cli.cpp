@@ -460,10 +460,14 @@ int run_bench_mode(Qwen4Model& model, MtpDrafter& drafter, const CliOptions& opt
     std::vector<float> logits(static_cast<size_t>(vocab_size), 0.0f);
     std::vector<float> hidden(hc_dim, 0.0f);
 
-    std::printf("Running benchmark: prompt=%d tokens, generate=%d tokens, mtp=%s (k=%d)...\n",
+    std::printf("Running benchmark: prompt=%d tokens, generate=%d tokens, mtp=%s (k=%d), "
+                "expert_io=%s, lm_head=%s, cpu_moe=%s...\n",
                 prompt_len, gen_len,
                 (opts.enable_mtp && drafter.is_ready()) ? "ON" : "OFF",
-                opts.draft_k);
+                opts.draft_k,
+                model.expert_cache().is_mmap_mode() ? "mmap" : "direct",
+                model.memory_plan().lm_head_on_gpu ? "GPU" : "CPU",
+                model.use_cpu_vnni() ? "vnni" : "fp32");
 
     // 1. Timed Prefill
     const auto t_prefill_start = std::chrono::steady_clock::now();
@@ -556,7 +560,13 @@ int run_bench_mode(Qwen4Model& model, MtpDrafter& drafter, const CliOptions& opt
         std::chrono::duration<double, std::milli>(t_gen_end - t_gen_start).count();
     sample_vram_usage(total_vram, min_free_vram);
 
-    std::printf("\nMemoryPlan: %s\n\n", model.memory_plan().summary.c_str());
+    std::printf("\nConfig:     expert_io=%s, lm_head=%s, cpu_moe=%s, mtp=%s (k=%d)\n",
+                model.expert_cache().is_mmap_mode() ? "mmap" : "direct",
+                model.memory_plan().lm_head_on_gpu ? "GPU" : "CPU",
+                model.use_cpu_vnni() ? "vnni" : "fp32",
+                (opts.enable_mtp && drafter.is_ready()) ? "ON" : "OFF",
+                opts.draft_k);
+    std::printf("MemoryPlan: %s\n\n", model.memory_plan().summary.c_str());
     std::printf("%s\n", model.profiler().format_report(prompt_len, prompt_ms, decoded_count, gen_ms).c_str());
     print_runtime_memory_telemetry(drafter, total_vram, min_free_vram);
 
@@ -796,6 +806,9 @@ void print_cli_usage(const char* argv0) {
         "  --ram-budget <MB>          Tier-2 expert RAM arena cap in MiB (default: 0 = auto min(10240, avail-2048))\n"
         "  --vram-reserve <MB>        Free VRAM headroom reserved for Windows WDDM (default: 256)\n"
         "  --threads <int>            CPU thread pool worker count (default: 8)\n"
+        "  --expert-io <mmap|direct>  Routed expert I/O mode (default: mmap; 11.52 GB PLE always direct NVMe)\n"
+        "  --lm-head-cpu              Place 540 MiB output.weight on CPU (+~350 Tier-1 VRAM hot experts)\n"
+        "  --cpu-vnni                 Enable experimental VNNI Q8_K quantization for CPU MoE (default: off / FP32 exact)\n"
         "  --mtp / --no-mtp           Enable/disable blk.40 MTP speculative decoding (default: --mtp)\n"
         "  --draft-k <int>            MTP speculative draft length 1..2 (default: 2)\n\n"
         "Sampling & Prompt Options:\n"
@@ -882,6 +895,22 @@ Status parse_cli_args(int argc, char** argv, CliOptions& out) {
             if (!parse_int_strict(v, out.threads) || out.threads <= 0) {
                 return Status::error("Invalid --threads value: " + std::string(v));
             }
+        } else if (arg == "--expert-io") {
+            const char* v = nullptr;
+            Status st = require_val(v);
+            if (!st.is_ok()) return st;
+            const std::string mode(v);
+            if (mode == "mmap") {
+                out.expert_io = ExpertIoMode::Mmap;
+            } else if (mode == "direct") {
+                out.expert_io = ExpertIoMode::Direct;
+            } else {
+                return Status::error("Invalid --expert-io value (expected mmap or direct): " + mode);
+            }
+        } else if (arg == "--lm-head-cpu") {
+            out.force_lm_head_cpu = true;
+        } else if (arg == "--cpu-vnni") {
+            out.cpu_vnni = true;
         } else if (arg == "--mtp") {
             out.enable_mtp = true;
         } else if (arg == "--no-mtp") {
@@ -1020,7 +1049,10 @@ int run_cli(const CliOptions& opts) {
 
     Qwen4Model model;
     Status st = model.load(wpath, opts.ctx, opts.ram_budget_mb, opts.vram_reserve_mb,
-                           opts.enable_mtp, opts.threads);
+                           opts.enable_mtp, opts.threads,
+                           opts.expert_io == ExpertIoMode::Mmap,
+                           opts.force_lm_head_cpu,
+                           opts.cpu_vnni);
     if (!st.is_ok()) {
         std::fprintf(stderr, "Failed to load model: %s\n", st.message().c_str());
         return 1;

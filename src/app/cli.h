@@ -1,6 +1,7 @@
 #pragma once
 
 #include "core/status.h"
+#include "memory/expert_cache.h"
 
 #include <cstdint>
 #include <string>
@@ -23,6 +24,10 @@ struct CliOptions {
     size_t ram_budget_mb = 0;
     size_t vram_reserve_mb = 256;
     int threads = 8;
+
+    ExpertIoMode expert_io = ExpertIoMode::Mmap;
+    bool force_lm_head_cpu = false;
+    bool cpu_vnni = false;
 
     bool enable_mtp = true;
     int draft_k = 2;

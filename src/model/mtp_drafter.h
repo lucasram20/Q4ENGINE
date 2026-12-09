@@ -2,6 +2,7 @@
 
 #include "core/status.h"
 #include "core/types.h"
+#include "memory/expert_cache.h"
 #include "model/sampler.h"
 
 #include <cuda_runtime.h>
@@ -177,7 +178,15 @@ private:
     uint16_t* d_ids_ = nullptr;
     float* d_weights_top_ = nullptr;
 
+    size_t router_pack_ids_off_ = 0;
+    size_t router_pack_h_off_ = 0;
+    size_t mailbox_cpu_out_off_ = 0;
+
     // Reusable host buffers to eliminate per-step heap allocations.
+    std::vector<ExpertView> vram_views_;
+    std::vector<float> vram_weights_;
+    std::vector<uint16_t> miss_ids_;
+    std::vector<float> miss_weights_;
     std::vector<float> host_emb_;
     std::vector<float> draft_logits_;
     std::vector<float> verify_logits_;

@@ -1218,4 +1218,183 @@ Q4_TEST(cpu_error_paths_and_raii_unpin) {
     }
 }
 
+Q4_TEST(single_barrier_decode_and_workspace_reuse_parity) {
+    TempFileGuard tmp(L"q4_v11_single_barrier.gguf");
+    const MockMoeData data = build_mock_1layer_gguf(
+        tmp.path,
+        q4::GGMLType::IQ3_S, q4::GGMLType::IQ4_XS, q4::GGMLType::Q4_K, q4::GGMLType::Q8_0,
+        11000ULL);
+
+    q4::GGUFReader reader;
+    Q4_EXPECT_TRUE(reader.open(tmp.path.wstring()).is_ok());
+    q4::Qwen4Config cfg;
+    Q4_EXPECT_TRUE(q4::parse_qwen4_config(reader, cfg).is_ok());
+    q4::NvmeStore store;
+    Q4_EXPECT_TRUE(store.open(tmp.path.wstring(), true).is_ok());
+
+    const size_t raw_slot =
+        data.gate_exp_bytes + 256 + data.up_exp_bytes + 256 + data.down_exp_bytes + 4096;
+
+    q4::ThreadPool pool(8);
+
+    for (bool use_mmap : {false, true}) {
+        q4::ExpertCache cache;
+        Q4_EXPECT_TRUE(cache.init(
+            reader, cfg, &store, 0, 12 * raw_slot,
+            use_mmap, use_mmap ? tmp.path.wstring() : L"").is_ok());
+
+        const int counts[3] = {1, 5, 8};
+        for (int ci = 0; ci < 3; ++ci) {
+            const int mc = counts[ci];
+            const std::vector<float> h_in = make_random_vec(kDim, 12000ULL + ci + (use_mmap ? 100ULL : 0ULL), 0.7f);
+            std::vector<uint16_t> ids(static_cast<size_t>(mc));
+            std::vector<float> weights(static_cast<size_t>(mc));
+            for (int i = 0; i < mc; ++i) {
+                ids[static_cast<size_t>(i)] = static_cast<uint16_t>((i * 3 + ci) % kNumExperts);
+                weights[static_cast<size_t>(i)] = (mc == 5 && i == 2) ? 0.0f : (0.25f - 0.02f * static_cast<float>(i));
+            }
+
+            std::vector<float> got(kDim, 123.0f);
+            Q4_EXPECT_TRUE(q4::cpu::moe_run_cpu_experts(
+                0, h_in.data(), ids.data(), weights.data(), mc,
+                cache, pool, nullptr, got.data(), kDim, kFfExp).is_ok());
+
+            std::vector<float> ref(kDim, 0.0f);
+            for (int i = 0; i < mc; ++i) {
+                if (weights[static_cast<size_t>(i)] == 0.0f) {
+                    continue;
+                }
+                const uint16_t eid = ids[static_cast<size_t>(i)];
+                scalar_expert_add(
+                    q4::GGMLType::IQ3_S,
+                    data.exp_gate.data() + static_cast<size_t>(eid) * data.gate_exp_bytes,
+                    q4::GGMLType::IQ4_XS,
+                    data.exp_up.data() + static_cast<size_t>(eid) * data.up_exp_bytes,
+                    q4::GGMLType::Q4_K,
+                    data.exp_down.data() + static_cast<size_t>(eid) * data.down_exp_bytes,
+                    h_in.data(), kDim, kFfExp, weights[static_cast<size_t>(i)], ref.data());
+            }
+
+            verify_parity(got, ref, 2e-3f, 0.99995f,
+                          use_mmap ? "single_barrier_mmap" : "single_barrier_direct");
+        }
+    }
+}
+
+Q4_TEST(multi_token_m3_m16_gemm_and_singleton_wave_parity) {
+    struct TypeTriple {
+        q4::GGMLType g;
+        q4::GGMLType u;
+        q4::GGMLType d;
+        const char* tag;
+    };
+    const TypeTriple triples[2] = {
+        {q4::GGMLType::IQ3_S, q4::GGMLType::IQ4_XS, q4::GGMLType::Q4_K, "iq3s_iq4xs_q4k"},
+        {q4::GGMLType::Q8_0,  q4::GGMLType::Q8_0,   q4::GGMLType::Q8_0, "q8_0"},
+    };
+
+    q4::ThreadPool pool(8);
+
+    for (int ti = 0; ti < 2; ++ti) {
+        const auto& tr = triples[ti];
+        const std::wstring wname = (ti == 0) ? L"q4_v11_gemm_iq.gguf" : L"q4_v11_gemm_q8.gguf";
+        TempFileGuard tmp(wname);
+        const MockMoeData data = build_mock_1layer_gguf(
+            tmp.path, tr.g, tr.u, tr.d, q4::GGMLType::Q8_0, 14000ULL + ti * 100ULL);
+
+        q4::GGUFReader reader;
+        Q4_EXPECT_TRUE(reader.open(tmp.path.wstring()).is_ok());
+        q4::Qwen4Config cfg;
+        Q4_EXPECT_TRUE(q4::parse_qwen4_config(reader, cfg).is_ok());
+        q4::NvmeStore store;
+        Q4_EXPECT_TRUE(store.open(tmp.path.wstring(), true).is_ok());
+
+        const size_t raw_slot =
+            data.gate_exp_bytes + 256 + data.up_exp_bytes + 256 + data.down_exp_bytes + 4096;
+
+        for (bool use_mmap : {false, true}) {
+            q4::ExpertCache cache;
+            Q4_EXPECT_TRUE(cache.init(
+                reader, cfg, &store, 0, 16 * raw_slot,
+                use_mmap, use_mmap ? tmp.path.wstring() : L"").is_ok());
+
+            auto run_case = [&](int n_tokens, int stride_k,
+                                const std::vector<uint16_t>& ids,
+                                const std::vector<float>& weights,
+                                const char* sublabel) {
+                const std::vector<float> h_in = make_random_vec(
+                    n_tokens * kDim, 15000ULL + n_tokens + ti * 10ULL + (use_mmap ? 1ULL : 0ULL), 0.7f);
+                std::vector<float> got(static_cast<size_t>(n_tokens) * kDim, -9.0f);
+                q4::Profiler prof;
+
+                Q4_EXPECT_TRUE(q4::cpu::moe_run_cpu_experts_batch(
+                    0, h_in.data(), ids.data(), weights.data(),
+                    n_tokens, stride_k, cache, pool, &prof,
+                    got.data(), kDim, kFfExp).is_ok());
+                Q4_EXPECT_TRUE(prof.tier_hits(2) + prof.tier_hits(3) > 0);
+
+                std::vector<float> ref(static_cast<size_t>(n_tokens) * kDim, 0.0f);
+                for (int t = 0; t < n_tokens; ++t) {
+                    const float* ht = h_in.data() + static_cast<size_t>(t) * kDim;
+                    float* rt = ref.data() + static_cast<size_t>(t) * kDim;
+                    for (int k = 0; k < stride_k; ++k) {
+                        const size_t idx = static_cast<size_t>(t) * stride_k + k;
+                        const uint16_t eid = ids[idx];
+                        const float w = weights[idx];
+                        if (eid == q4::cpu::kSkipExpertId || w == 0.0f) {
+                            continue;
+                        }
+                        scalar_expert_add(
+                            tr.g, data.exp_gate.data() + static_cast<size_t>(eid) * data.gate_exp_bytes,
+                            tr.u, data.exp_up.data() + static_cast<size_t>(eid) * data.up_exp_bytes,
+                            tr.d, data.exp_down.data() + static_cast<size_t>(eid) * data.down_exp_bytes,
+                            ht, kDim, kFfExp, w, rt);
+                    }
+                }
+                verify_parity(got, ref, 2e-3f, 0.99995f, sublabel);
+            };
+
+            // Case A: M=3 verify chunk (expert 0 hit by M=3, expert 1 by M=2, experts 2..7 singletons M=1).
+            {
+                constexpr int n_tok = 3;
+                constexpr int k_str = 6;
+                const std::vector<uint16_t> ids = {
+                    0, 1, 2, 3, q4::cpu::kSkipExpertId, 8,
+                    0, 1, 4, 5, 9, q4::cpu::kSkipExpertId,
+                    0, 6, 7, 10, 11, q4::cpu::kSkipExpertId
+                };
+                std::vector<float> w(n_tok * k_str, 0.0f);
+                for (size_t i = 0; i < w.size(); ++i) {
+                    w[i] = (ids[i] == q4::cpu::kSkipExpertId) ? 0.0f : (0.18f + 0.01f * static_cast<float>(i % 5));
+                }
+                run_case(n_tok, k_str, ids, w, use_mmap ? "gemm_m3_mmap" : "gemm_m3_direct");
+            }
+
+            // Case B: M=16 prefill chunk (expert 4 hit by M=16, expert 5 hit by M=3, plus M=1 singletons).
+            {
+                constexpr int n_tok = 16;
+                constexpr int k_str = 4;
+                std::vector<uint16_t> ids(n_tok * k_str, q4::cpu::kSkipExpertId);
+                std::vector<float> w(n_tok * k_str, 0.0f);
+                for (int t = 0; t < n_tok; ++t) {
+                    ids[static_cast<size_t>(t) * k_str + 0] = 4; // M=16
+                    w[static_cast<size_t>(t) * k_str + 0] = 0.25f;
+                    if (t == 1 || t == 7 || t == 14) {
+                        ids[static_cast<size_t>(t) * k_str + 1] = 5; // M=3
+                        w[static_cast<size_t>(t) * k_str + 1] = 0.20f;
+                    }
+                    if (t < 10) {
+                        const uint16_t singleton_eid = static_cast<uint16_t>((6 + t) % kNumExperts);
+                        if (singleton_eid != 4 && singleton_eid != 5) {
+                            ids[static_cast<size_t>(t) * k_str + 2] = singleton_eid; // M=1
+                            w[static_cast<size_t>(t) * k_str + 2] = 0.15f;
+                        }
+                    }
+                }
+                run_case(n_tok, k_str, ids, w, use_mmap ? "gemm_m16_mmap" : "gemm_m16_direct");
+            }
+        }
+    }
+}
+
 int main() { return q4test::run_all(); }

@@ -11,8 +11,9 @@ namespace q4::cpu {
 
 inline constexpr uint16_t kSkipExpertId = 0xFFFFu;
 
-/// Fetches miss_count Tier-2/Tier-3 routed experts for a single token from ExpertCache,
-/// computes weighted SwiGLU expert outputs via gemv_dual_f32 + gemv_f32 across pool,
+/// Fetches miss_count Tier-2/Tier-3 routed experts for a single token from ExpertCache
+/// (issuing async OS prefetch when in mmap mode), computes weighted SwiGLU expert outputs
+/// across pool using a two-barrier multi-expert schedule (gate+up then fused down+accum),
 /// accumulates into h_out_accum[D], and releases cache pins via RAII guard even on error.
 Status moe_run_cpu_experts(uint16_t layer,
                            const float* h_in,
@@ -24,11 +25,13 @@ Status moe_run_cpu_experts(uint16_t layer,
                            Profiler* prof,
                            float* h_out_accum,
                            int D,
-                           int ff_exp);
+                           int ff_exp,
+                           bool use_vnni = false);
 
-/// Batched prefill helper: groups active experts across n_tokens in <=32-token chunks
-/// so each unique expert in a chunk is fetched once from ExpertCache, then computes and
-/// accumulates weighted outputs into h_out_accum[n_tokens * D].
+/// Batched prefill/verify helper: groups active experts across n_tokens in <=32-token chunks
+/// so each unique expert in a chunk is prefetched and fetched once from ExpertCache.
+/// Experts hit by M >= 2 tokens run through batched dual/down GEMM;
+/// singleton experts (M == 1) share a two-barrier multi-expert pass across the wave.
 /// Slots with miss_ids[t * stride_k + k] == kSkipExpertId are skipped.
 Status moe_run_cpu_experts_batch(uint16_t layer,
                                  const float* h_in,
@@ -41,6 +44,7 @@ Status moe_run_cpu_experts_batch(uint16_t layer,
                                  Profiler* prof,
                                  float* h_out_accum,
                                  int D,
-                                 int ff_exp);
+                                 int ff_exp,
+                                 bool use_vnni = false);
 
 } // namespace q4::cpu
