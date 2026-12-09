@@ -30,8 +30,8 @@ static_assert(sizeof(BlockQ8_K) == 292, "BlockQ8_K must be 292 bytes");
 // If `cols % 256 != 0`, trailing elements in the final block are zero-padded.
 void quantize_row_q8_k(const float* x, BlockQ8_K* out, int cols);
 
-// Exact GGML golden reference dequantization for:
-// F32, BF16, F16, Q4_0, Q8_0, Q4_K, IQ3_S, IQ4_XS.
+// Exact GGML golden reference dequantization for all 13 supported types:
+// F32, BF16, F16, Q4_0, Q8_0, Q4_K, Q5_K, Q6_K, IQ2_XS, IQ2_S, IQ3_XXS, IQ3_S, IQ4_XS.
 void dequant_row(GGMLType type, const void* src, float* dst, int cols);
 
 // Exact scalar golden dot product against FP32 x.

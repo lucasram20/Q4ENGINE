@@ -137,6 +137,61 @@ std::vector<uint8_t> make_random_matrix(q4::GGMLType type, int rows, int cols, u
                 }
                 break;
             }
+            case q4::GGMLType::Q5_K: {
+                const int nb = cols / 256;
+                auto* b = reinterpret_cast<q4::BlockQ5_K*>(row);
+                for (int i = 0; i < nb; ++i) {
+                    b[i].d = fp32_to_fp16_round(rng.next_uniform(0.0003f, 0.001f) * scale);
+                    b[i].dmin = fp32_to_fp16_round(rng.next_uniform(0.0003f, 0.001f) * scale);
+                    fill_random_bytes(rng, b[i].scales, sizeof(b[i].scales));
+                    fill_random_bytes(rng, b[i].qh, sizeof(b[i].qh));
+                    fill_random_bytes(rng, b[i].qs, sizeof(b[i].qs));
+                }
+                break;
+            }
+            case q4::GGMLType::Q6_K: {
+                const int nb = cols / 256;
+                auto* b = reinterpret_cast<q4::BlockQ6_K*>(row);
+                for (int i = 0; i < nb; ++i) {
+                    b[i].d = fp32_to_fp16_round(rng.next_uniform(0.0001f, 0.0005f) * scale);
+                    fill_random_bytes(rng, b[i].ql, sizeof(b[i].ql));
+                    fill_random_bytes(rng, b[i].qh, sizeof(b[i].qh));
+                    fill_random_bytes(rng, reinterpret_cast<uint8_t*>(b[i].scales), sizeof(b[i].scales));
+                }
+                break;
+            }
+            case q4::GGMLType::IQ2_XS: {
+                const int nb = cols / 256;
+                auto* b = reinterpret_cast<q4::BlockIQ2_XS*>(row);
+                for (int i = 0; i < nb; ++i) {
+                    b[i].d = fp32_to_fp16_round(rng.next_uniform(0.001f, 0.005f) * scale);
+                    for (int j = 0; j < 32; ++j) {
+                        b[i].qs[j] = static_cast<uint16_t>(rng.next_u32() & 0xFFFFu);
+                    }
+                    fill_random_bytes(rng, b[i].scales, sizeof(b[i].scales));
+                }
+                break;
+            }
+            case q4::GGMLType::IQ2_S: {
+                const int nb = cols / 256;
+                auto* b = reinterpret_cast<q4::BlockIQ2_S*>(row);
+                for (int i = 0; i < nb; ++i) {
+                    b[i].d = fp32_to_fp16_round(rng.next_uniform(0.001f, 0.005f) * scale);
+                    fill_random_bytes(rng, b[i].qs, sizeof(b[i].qs));
+                    fill_random_bytes(rng, b[i].qh, sizeof(b[i].qh));
+                    fill_random_bytes(rng, b[i].scales, sizeof(b[i].scales));
+                }
+                break;
+            }
+            case q4::GGMLType::IQ3_XXS: {
+                const int nb = cols / 256;
+                auto* b = reinterpret_cast<q4::BlockIQ3_XXS*>(row);
+                for (int i = 0; i < nb; ++i) {
+                    b[i].d = fp32_to_fp16_round(rng.next_uniform(0.0005f, 0.002f) * scale);
+                    fill_random_bytes(rng, b[i].qs, sizeof(b[i].qs));
+                }
+                break;
+            }
             case q4::GGMLType::IQ3_S: {
                 const int nb = cols / 256;
                 auto* b = reinterpret_cast<q4::BlockIQ3_S*>(row);
@@ -273,7 +328,10 @@ void verify_vnni_parity(const std::vector<float>& got, const std::vector<float>&
 
 bool is_vnni_type(q4::GGMLType t) {
     return t == q4::GGMLType::Q8_0 || t == q4::GGMLType::Q4_K ||
-           t == q4::GGMLType::IQ3_S || t == q4::GGMLType::IQ4_XS;
+           t == q4::GGMLType::Q5_K || t == q4::GGMLType::Q6_K ||
+           t == q4::GGMLType::IQ2_XS || t == q4::GGMLType::IQ2_S ||
+           t == q4::GGMLType::IQ3_XXS || t == q4::GGMLType::IQ3_S ||
+           t == q4::GGMLType::IQ4_XS;
 }
 
 std::vector<float> dequant_q8_k_vec(const float* x, int cols) {
@@ -295,6 +353,11 @@ constexpr q4::GGMLType kAllTypes[] = {
     q4::GGMLType::Q4_0,
     q4::GGMLType::Q8_0,
     q4::GGMLType::Q4_K,
+    q4::GGMLType::Q5_K,
+    q4::GGMLType::Q6_K,
+    q4::GGMLType::IQ2_XS,
+    q4::GGMLType::IQ2_S,
+    q4::GGMLType::IQ3_XXS,
     q4::GGMLType::IQ3_S,
     q4::GGMLType::IQ4_XS,
 };
@@ -501,6 +564,189 @@ Q4_TEST(dequant_all_8_formats_exact_ggml_formulas) {
     }
 }
 
+Q4_TEST(dequant_v12_5_formats_exact_ggml_formulas) {
+    // 1. Q5_K (512 cols: verifies get_scale_min_k4 and qh high bit u1/u2 progression)
+    {
+        const auto raw = make_random_matrix(q4::GGMLType::Q5_K, 1, 512, 1301);
+        std::vector<float> out(512, 0.0f);
+        q4::cpu::dequant_row(q4::GGMLType::Q5_K, raw.data(), out.data(), 512);
+        const auto* blks = reinterpret_cast<const q4::BlockQ5_K*>(raw.data());
+        for (int b = 0; b < 2; ++b) {
+            const float d = q4::fp16_to_fp32(blks[b].d);
+            const float dmin = q4::fp16_to_fp32(blks[b].dmin);
+            const uint8_t* ql = blks[b].qs;
+            const uint8_t* qh = blks[b].qh;
+            int out_idx = b * 256;
+            int is = 0;
+            uint8_t u1 = 1;
+            uint8_t u2 = 2;
+            for (int j = 0; j < 256; j += 64) {
+                uint8_t sc1 = 0, m1_u = 0, sc2 = 0, m2_u = 0;
+                ref_get_scale_min_k4(is + 0, blks[b].scales, &sc1, &m1_u);
+                ref_get_scale_min_k4(is + 1, blks[b].scales, &sc2, &m2_u);
+                const float d1 = d * sc1;
+                const float m1 = dmin * m1_u;
+                const float d2 = d * sc2;
+                const float m2 = dmin * m2_u;
+                for (int l = 0; l < 32; ++l) {
+                    const int q = static_cast<int>(ql[l] & 0x0Fu) + ((qh[l] & u1) ? 16 : 0);
+                    Q4_EXPECT_EQ(out[static_cast<size_t>(out_idx + l)], d1 * static_cast<float>(q) - m1);
+                }
+                for (int l = 0; l < 32; ++l) {
+                    const int q = static_cast<int>(ql[l] >> 4) + ((qh[l] & u2) ? 16 : 0);
+                    Q4_EXPECT_EQ(out[static_cast<size_t>(out_idx + 32 + l)], d2 * static_cast<float>(q) - m2);
+                }
+                out_idx += 64;
+                ql += 32;
+                is += 2;
+                u1 = static_cast<uint8_t>(u1 << 2);
+                u2 = static_cast<uint8_t>(u2 << 2);
+            }
+        }
+    }
+
+    // 2. Q6_K (512 cols: verifies signed int8 scales, ql/qh interleaving, and -32 offset)
+    {
+        const auto raw = make_random_matrix(q4::GGMLType::Q6_K, 1, 512, 1401);
+        std::vector<float> out(512, 0.0f);
+        q4::cpu::dequant_row(q4::GGMLType::Q6_K, raw.data(), out.data(), 512);
+        const auto* blks = reinterpret_cast<const q4::BlockQ6_K*>(raw.data());
+        for (int b = 0; b < 2; ++b) {
+            const float d = q4::fp16_to_fp32(blks[b].d);
+            const uint8_t* ql = blks[b].ql;
+            const uint8_t* qh = blks[b].qh;
+            const int8_t* sc = blks[b].scales;
+            int out_idx = b * 256;
+            for (int n = 0; n < 256; n += 128) {
+                for (int l = 0; l < 32; ++l) {
+                    const int is = l / 16;
+                    const int q1 = static_cast<int>((ql[l + 0] & 0x0Fu) | (((qh[l] >> 0) & 3u) << 4)) - 32;
+                    const int q2 = static_cast<int>((ql[l + 32] & 0x0Fu) | (((qh[l] >> 2) & 3u) << 4)) - 32;
+                    const int q3 = static_cast<int>((ql[l + 0] >> 4) | (((qh[l] >> 4) & 3u) << 4)) - 32;
+                    const int q4 = static_cast<int>((ql[l + 32] >> 4) | (((qh[l] >> 6) & 3u) << 4)) - 32;
+                    Q4_EXPECT_EQ(out[static_cast<size_t>(out_idx + l + 0)], d * sc[is + 0] * q1);
+                    Q4_EXPECT_EQ(out[static_cast<size_t>(out_idx + l + 32)], d * sc[is + 2] * q2);
+                    Q4_EXPECT_EQ(out[static_cast<size_t>(out_idx + l + 64)], d * sc[is + 4] * q3);
+                    Q4_EXPECT_EQ(out[static_cast<size_t>(out_idx + l + 96)], d * sc[is + 6] * q4);
+                }
+                out_idx += 128;
+                ql += 64;
+                qh += 32;
+                sc += 8;
+            }
+        }
+    }
+
+    // 3. IQ2_XS (256 cols: verifies 9-bit grid, 7-bit kSignsIQ2XS, and (0.5 + sc)*0.25 multiplier)
+    {
+        q4::BlockIQ2_XS blk{};
+        blk.d = fp32_to_fp16_round(0.0625f);
+        for (int i = 0; i < 32; ++i) {
+            blk.qs[i] = static_cast<uint16_t>(((i * 19 + 7) & 511u) | (((i * 11 + 3) & 127u) << 9));
+        }
+        for (int i = 0; i < 8; ++i) {
+            blk.scales[i] = static_cast<uint8_t>((i & 0xFu) | (((15 - i) & 0xFu) << 4));
+        }
+        std::vector<float> out(256, 0.0f);
+        q4::cpu::dequant_row(q4::GGMLType::IQ2_XS, &blk, out.data(), 256);
+
+        const float d = q4::fp16_to_fp32(blk.d);
+        int idx = 0;
+        for (int ib32 = 0; ib32 < 8; ++ib32) {
+            const float db[2] = {
+                d * (0.5f + static_cast<float>(blk.scales[ib32] & 0x0Fu)) * 0.25f,
+                d * (0.5f + static_cast<float>(blk.scales[ib32] >> 4)) * 0.25f,
+            };
+            for (int l = 0; l < 4; ++l) {
+                const uint16_t q = blk.qs[4 * ib32 + l];
+                const uint64_t g = q4::kIQ2XSGrid[q & 511u];
+                const uint8_t sg = q4::kSignsIQ2XS[q >> 9];
+                for (int j = 0; j < 8; ++j) {
+                    const float mag = static_cast<float>((g >> (8 * j)) & 0xFFu);
+                    const float s = (sg & (1u << j)) ? -1.0f : 1.0f;
+                    Q4_EXPECT_EQ(out[static_cast<size_t>(idx + j)], db[l / 2] * mag * s);
+                }
+                idx += 8;
+            }
+        }
+    }
+
+    // 4. IQ2_S (256 cols: verifies 10-bit qh|qs grid, qs[32..63] signs, and (0.5 + sc)*0.25 multiplier)
+    {
+        q4::BlockIQ2_S blk{};
+        blk.d = fp32_to_fp16_round(0.0625f);
+        for (int i = 0; i < 64; ++i) {
+            blk.qs[i] = static_cast<uint8_t>((i * 41 + 13) & 0xFFu);
+        }
+        for (int i = 0; i < 8; ++i) {
+            blk.qh[i] = static_cast<uint8_t>(0xB6u ^ (i * 23));
+            blk.scales[i] = static_cast<uint8_t>(((i * 3) & 0xFu) | (((15 - i) & 0xFu) << 4));
+        }
+        std::vector<float> out(256, 0.0f);
+        q4::cpu::dequant_row(q4::GGMLType::IQ2_S, &blk, out.data(), 256);
+
+        const float d = q4::fp16_to_fp32(blk.d);
+        const uint8_t* qs = blk.qs;
+        const uint8_t* sg = blk.qs + 32;
+        int idx = 0;
+        for (int ib32 = 0; ib32 < 8; ++ib32) {
+            const float db[2] = {
+                d * (0.5f + static_cast<float>(blk.scales[ib32] & 0x0Fu)) * 0.25f,
+                d * (0.5f + static_cast<float>(blk.scales[ib32] >> 4)) * 0.25f,
+            };
+            for (int l = 0; l < 4; ++l) {
+                const uint32_t gidx = static_cast<uint32_t>(qs[l]) |
+                                      ((static_cast<uint32_t>(blk.qh[ib32]) << (8 - 2 * l)) & 0x300u);
+                const uint64_t g = q4::kIQ2SGrid[gidx];
+                for (int j = 0; j < 8; ++j) {
+                    const float mag = static_cast<float>((g >> (8 * j)) & 0xFFu);
+                    const float s = (sg[l] & (1u << j)) ? -1.0f : 1.0f;
+                    Q4_EXPECT_EQ(out[static_cast<size_t>(idx + j)], db[l / 2] * mag * s);
+                }
+                idx += 8;
+            }
+            qs += 4;
+            sg += 4;
+        }
+    }
+
+    // 5. IQ3_XXS (256 cols: verifies aux32 packed 4x7b signs + 4b scale and (0.5 + sc)*0.5 multiplier)
+    {
+        q4::BlockIQ3_XXS blk{};
+        blk.d = fp32_to_fp16_round(0.03125f);
+        for (int i = 0; i < 96; ++i) {
+            blk.qs[i] = static_cast<uint8_t>((i * 53 + 17) & 0xFFu);
+        }
+        std::vector<float> out(256, 0.0f);
+        q4::cpu::dequant_row(q4::GGMLType::IQ3_XXS, &blk, out.data(), 256);
+
+        const float d = q4::fp16_to_fp32(blk.d);
+        const uint8_t* qs = blk.qs;
+        const uint8_t* gas = blk.qs + 64;
+        int idx = 0;
+        for (int ib32 = 0; ib32 < 8; ++ib32) {
+            uint32_t aux32 = 0;
+            std::memcpy(&aux32, gas + 4 * ib32, sizeof(aux32));
+            const float db = d * (0.5f + static_cast<float>(aux32 >> 28)) * 0.5f;
+            for (int l = 0; l < 4; ++l) {
+                const uint8_t sg = q4::kSignsIQ2XS[(aux32 >> (7 * l)) & 127u];
+                const uint32_t g1 = q4::kIQ3XXSGrid[qs[2 * l + 0]];
+                const uint32_t g2 = q4::kIQ3XXSGrid[qs[2 * l + 1]];
+                for (int j = 0; j < 4; ++j) {
+                    const float m1 = static_cast<float>((g1 >> (8 * j)) & 0xFFu);
+                    const float m2 = static_cast<float>((g2 >> (8 * j)) & 0xFFu);
+                    const float s1 = (sg & (1u << (j + 0))) ? -1.0f : 1.0f;
+                    const float s2 = (sg & (1u << (j + 4))) ? -1.0f : 1.0f;
+                    Q4_EXPECT_EQ(out[static_cast<size_t>(idx + j + 0)], db * m1 * s1);
+                    Q4_EXPECT_EQ(out[static_cast<size_t>(idx + j + 4)], db * m2 * s2);
+                }
+                idx += 8;
+            }
+            qs += 8;
+        }
+    }
+}
+
 Q4_TEST(dot_row_parity_all_8_types_512_and_2048) {
     const int col_sizes[] = {512, 2048};
     const bool has_avx2 = q4::cpu::cpu_has_avx2();
@@ -617,11 +863,21 @@ Q4_TEST(gemv_dual_f32_same_and_mixed_types) {
         {q4::GGMLType::Q4_0, q4::GGMLType::Q4_0},
         {q4::GGMLType::Q8_0, q4::GGMLType::Q8_0},
         {q4::GGMLType::Q4_K, q4::GGMLType::Q4_K},
+        {q4::GGMLType::Q5_K, q4::GGMLType::Q5_K},
+        {q4::GGMLType::Q6_K, q4::GGMLType::Q6_K},
+        {q4::GGMLType::IQ2_XS, q4::GGMLType::IQ2_XS},
+        {q4::GGMLType::IQ2_S, q4::GGMLType::IQ2_S},
+        {q4::GGMLType::IQ3_XXS, q4::GGMLType::IQ3_XXS},
         {q4::GGMLType::IQ3_S, q4::GGMLType::IQ3_S},
         {q4::GGMLType::IQ4_XS, q4::GGMLType::IQ4_XS},
-        // Mixed MoE pairs observed in AD-IQ3_S.gguf
+        // Mixed MoE & shared-expert pairs observed in AD-IQ3_S.gguf and AD-IQ2_XS.gguf
         {q4::GGMLType::IQ3_S, q4::GGMLType::IQ4_XS},
         {q4::GGMLType::Q4_K, q4::GGMLType::Q8_0},
+        {q4::GGMLType::Q5_K, q4::GGMLType::Q6_K},
+        {q4::GGMLType::Q6_K, q4::GGMLType::Q5_K},
+        {q4::GGMLType::IQ2_XS, q4::GGMLType::IQ2_S},
+        {q4::GGMLType::IQ2_S, q4::GGMLType::IQ3_XXS},
+        {q4::GGMLType::IQ2_XS, q4::GGMLType::IQ3_XXS},
     };
 
     for (int cols : col_sizes) {
@@ -808,6 +1064,11 @@ Q4_TEST(vnni_cpuid_q8_k_quant_and_parity_512_and_2048) {
         q4::GGMLType::IQ3_S,
         q4::GGMLType::IQ4_XS,
         q4::GGMLType::Q4_K,
+        q4::GGMLType::Q5_K,
+        q4::GGMLType::Q6_K,
+        q4::GGMLType::IQ2_XS,
+        q4::GGMLType::IQ2_S,
+        q4::GGMLType::IQ3_XXS,
         q4::GGMLType::Q8_0,
     };
     for (int cols : {512, 2048}) {
@@ -909,8 +1170,15 @@ Q4_TEST(gemm_and_gemm_dual_batched_parity_n1_2_3_4_7_16) {
             {q4::GGMLType::IQ3_S, q4::GGMLType::IQ3_S},
             {q4::GGMLType::IQ4_XS, q4::GGMLType::IQ4_XS},
             {q4::GGMLType::Q4_K, q4::GGMLType::Q4_K},
+            {q4::GGMLType::Q5_K, q4::GGMLType::Q5_K},
+            {q4::GGMLType::Q6_K, q4::GGMLType::Q6_K},
+            {q4::GGMLType::IQ2_XS, q4::GGMLType::IQ2_XS},
+            {q4::GGMLType::IQ2_S, q4::GGMLType::IQ2_S},
+            {q4::GGMLType::IQ3_XXS, q4::GGMLType::IQ3_XXS},
             {q4::GGMLType::Q8_0, q4::GGMLType::Q8_0},
             {q4::GGMLType::IQ3_S, q4::GGMLType::IQ4_XS},
+            {q4::GGMLType::Q5_K, q4::GGMLType::Q6_K},
+            {q4::GGMLType::IQ2_XS, q4::GGMLType::IQ3_XXS},
             {q4::GGMLType::F16, q4::GGMLType::F16},
         };
         for (size_t pi = 0; pi < sizeof(dual_pairs) / sizeof(dual_pairs[0]); ++pi) {
@@ -945,8 +1213,7 @@ Q4_TEST(rows_range_slicing_and_stride_isolation) {
     const float kSentinel = -98765.0f;
 
     const auto X = make_random_vec(n_tokens * cols, 51000ULL);
-    for (auto t : {q4::GGMLType::F32, q4::GGMLType::Q4_0, q4::GGMLType::Q8_0,
-                   q4::GGMLType::Q4_K, q4::GGMLType::IQ3_S, q4::GGMLType::IQ4_XS}) {
+    for (auto t : kAllTypes) {
         const auto Wg = make_random_matrix(t, rows, cols, 52000ULL + static_cast<uint64_t>(t), 0.05f);
         const auto Wu = make_random_matrix(q4::GGMLType::IQ4_XS, rows, cols, 53000ULL + static_cast<uint64_t>(t), 0.05f);
 
@@ -1123,6 +1390,111 @@ Q4_TEST(microbench_iq3s_and_iq4xs_512x2048_single_vs_batched) {
                     ms_1, gbps_1, ms_avx2_1 / ms_1,
                     ms_3, gbps_3_eff, speedup_3, ms_16, gbps_16_eff, speedup_16);
         Q4_EXPECT_TRUE(ms_1 > 0.0 && ms_3 > 0.0 && ms_16 > 0.0);
+    }
+}
+
+Q4_TEST(fp32_batched_and_dual_all_13_types_parity) {
+    q4::ThreadPool pool(6);
+    const int cols = 512;
+    const int rows = 37;
+    for (int n_tokens : {1, 2, 3, 4, 7}) {
+        const auto X = make_random_vec(n_tokens * cols, 71000ULL + n_tokens);
+        for (auto t : kAllTypes) {
+            const auto Wg = make_random_matrix(t, rows, cols, 72000ULL + static_cast<uint64_t>(t) * 29ULL + n_tokens, 0.25f);
+            const auto Wu = make_random_matrix(q4::GGMLType::IQ2_XS, rows, cols, 73000ULL + static_cast<uint64_t>(t) * 31ULL + n_tokens, 0.25f);
+            const size_t rb_g = q4::row_bytes(t, cols);
+            const size_t rb_u = q4::row_bytes(q4::GGMLType::IQ2_XS, cols);
+
+            std::vector<float> ref(static_cast<size_t>(n_tokens) * rows);
+            std::vector<float> ref_dual(static_cast<size_t>(n_tokens) * rows);
+            for (int tok = 0; tok < n_tokens; ++tok) {
+                const float* xt = X.data() + static_cast<size_t>(tok) * cols;
+                for (int r = 0; r < rows; ++r) {
+                    const float g = q4::cpu::dot_row_scalar(t, Wg.data() + static_cast<size_t>(r) * rb_g, xt, cols);
+                    const float u = q4::cpu::dot_row_scalar(q4::GGMLType::IQ2_XS, Wu.data() + static_cast<size_t>(r) * rb_u, xt, cols);
+                    ref[static_cast<size_t>(tok) * rows + r] = g;
+                    ref_dual[static_cast<size_t>(tok) * rows + r] = silu_ref(g) * u;
+                }
+            }
+
+            std::vector<float> got(static_cast<size_t>(n_tokens) * rows, 0.0f);
+            std::vector<float> got_dual(static_cast<size_t>(n_tokens) * rows, 0.0f);
+            q4::cpu::gemm_f32_fp32(t, Wg.data(), rows, cols, X.data(), n_tokens, got.data(), &pool);
+            q4::cpu::gemm_dual_f32_fp32(t, Wg.data(), q4::GGMLType::IQ2_XS, Wu.data(),
+                                        rows, cols, X.data(), n_tokens, got_dual.data(), &pool);
+            verify_close_vectors(got, ref, 1e-4f, 1e-4f, "fp32_all13_gemm");
+            verify_close_vectors(got_dual, ref_dual, 1e-4f, 1e-4f, "fp32_all13_gemm_dual");
+        }
+    }
+}
+
+Q4_TEST(microbench_iq2_xs_iq2_s_iq3_xxs_6_vs_8_threads) {
+    constexpr int kRows = 512;
+    constexpr int kCols = 2048;
+    constexpr int kIters = 400;
+
+    const auto x1 = make_random_vec(kCols, 80001ULL);
+    const auto x3 = make_random_vec(3 * kCols, 80003ULL);
+    const auto s1 = make_random_vec(kRows, 80101ULL);
+    const auto s3 = make_random_vec(3 * kRows, 80103ULL);
+
+    for (auto t : {q4::GGMLType::IQ2_XS, q4::GGMLType::IQ2_S, q4::GGMLType::IQ3_XXS}) {
+        const char* tname = (t == q4::GGMLType::IQ2_XS) ? "IQ2_XS"
+                            : (t == q4::GGMLType::IQ2_S) ? "IQ2_S"
+                                                         : "IQ3_XXS";
+        const auto Wg = make_random_matrix(t, kRows, kCols, 81000ULL + static_cast<uint64_t>(t), 0.04f);
+        const auto Wu = make_random_matrix(t, kRows, kCols, 82000ULL + static_cast<uint64_t>(t), 0.04f);
+        const auto Wd = make_random_matrix(t, kCols, kRows, 83000ULL + static_cast<uint64_t>(t), 0.04f);
+        const double expert_bytes = 3.0 * static_cast<double>(kRows) * q4::row_bytes(t, kCols);
+        std::vector<float> y(static_cast<size_t>(3) * kCols, 0.0f);
+
+        for (int n_threads : {6, 8}) {
+            q4::ThreadPool pool(n_threads);
+            for (int w = 0; w < 20; ++w) {
+                q4::cpu::gemm_dual_f32_fp32(t, Wg.data(), t, Wu.data(), kRows, kCols, x1.data(), 1, y.data(), &pool);
+                q4::cpu::gemm_f32_fp32(t, Wd.data(), kCols, kRows, s1.data(), 1, y.data(), &pool);
+            }
+
+            auto run_bench = [&](int n_tok, const float* X, const float* S, int mode) {
+                // mode: 0 = FP32-AVX512F, 1 = VNNI-Q8K, 2 = AVX2
+                double best_ms = 1e9;
+                for (int rep = 0; rep < 3; ++rep) {
+                    const auto t0 = std::chrono::steady_clock::now();
+                    for (int it = 0; it < kIters; ++it) {
+                        if (mode == 0) {
+                            q4::cpu::gemm_dual_f32_fp32(t, Wg.data(), t, Wu.data(), kRows, kCols, X, n_tok, y.data(), &pool);
+                            q4::cpu::gemm_f32_fp32(t, Wd.data(), kCols, kRows, S, n_tok, y.data(), &pool);
+                        } else if (mode == 1) {
+                            q4::cpu::gemm_dual_f32(t, Wg.data(), t, Wu.data(), kRows, kCols, X, n_tok, y.data(), &pool);
+                            q4::cpu::gemm_f32(t, Wd.data(), kCols, kRows, S, n_tok, y.data(), &pool);
+                        } else {
+                            q4::cpu::gemm_dual_f32_avx2(t, Wg.data(), t, Wu.data(), kRows, kCols, X, n_tok, y.data(), &pool);
+                            q4::cpu::gemm_f32_avx2(t, Wd.data(), kCols, kRows, S, n_tok, y.data(), &pool);
+                        }
+                    }
+                    const auto t1 = std::chrono::steady_clock::now();
+                    best_ms = std::min(best_ms, std::chrono::duration<double, std::milli>(t1 - t0).count() / kIters);
+                }
+                return best_ms;
+            };
+
+            const double ms_fp32_1 = run_bench(1, x1.data(), s1.data(), 0);
+            const double ms_fp32_3 = run_bench(3, x3.data(), s3.data(), 0);
+            const double ms_vnni_1 = run_bench(1, x1.data(), s1.data(), 1);
+            const double ms_vnni_3 = run_bench(3, x3.data(), s3.data(), 1);
+            const double ms_avx2_1 = run_bench(1, x1.data(), s1.data(), 2);
+
+            const double gbps_fp32_1 = (expert_bytes / 1e9) / (ms_fp32_1 / 1e3);
+            const double gbps_vnni_1 = (expert_bytes / 1e9) / (ms_vnni_1 / 1e3);
+            std::printf("  [BENCH %s 512x2048 %.2f MiB | %dT] AVX2 M=1: %.3f ms | "
+                        "FP32-AVX512F M=1: %.3f ms (%.2f GB/s), M=3: %.3f ms (%.2fx/tok) | "
+                        "VNNI M=1: %.3f ms (%.2f GB/s), M=3: %.3f ms (%.2fx/tok)\n",
+                        tname, expert_bytes / (1024.0 * 1024.0), n_threads,
+                        ms_avx2_1,
+                        ms_fp32_1, gbps_fp32_1, ms_fp32_3, (3.0 * ms_fp32_1) / ms_fp32_3,
+                        ms_vnni_1, gbps_vnni_1, ms_vnni_3, (3.0 * ms_vnni_1) / ms_vnni_3);
+            Q4_EXPECT_TRUE(ms_fp32_1 > 0.0 && ms_fp32_3 > 0.0 && ms_vnni_1 > 0.0);
+        }
     }
 }
 

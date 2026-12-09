@@ -150,6 +150,139 @@ inline void dequant_block_q4_k(const BlockQ4_K& blk, float* dst) {
     }
 }
 
+inline void dequant_block_q5_k(const BlockQ5_K& blk, float* dst) {
+    const float d = fp16_to_fp32(blk.d);
+    const float dmin = fp16_to_fp32(blk.dmin);
+    const uint8_t* ql = blk.qs;
+    const uint8_t* qh = blk.qh;
+    int is = 0;
+    uint8_t u1 = 1;
+    uint8_t u2 = 2;
+    for (int j = 0; j < 256; j += 64) {
+        uint8_t sc = 0;
+        uint8_t m = 0;
+        detail::get_scale_min_k4(is + 0, blk.scales, sc, m);
+        const float d1 = d * static_cast<float>(sc);
+        const float m1 = dmin * static_cast<float>(m);
+        detail::get_scale_min_k4(is + 1, blk.scales, sc, m);
+        const float d2 = d * static_cast<float>(sc);
+        const float m2 = dmin * static_cast<float>(m);
+        for (int l = 0; l < 32; ++l) {
+            const int q = static_cast<int>(ql[l] & 0x0Fu) + ((qh[l] & u1) ? 16 : 0);
+            dst[l] = d1 * static_cast<float>(q) - m1;
+        }
+        for (int l = 0; l < 32; ++l) {
+            const int q = static_cast<int>(ql[l] >> 4) + ((qh[l] & u2) ? 16 : 0);
+            dst[l + 32] = d2 * static_cast<float>(q) - m2;
+        }
+        dst += 64;
+        ql += 32;
+        is += 2;
+        u1 = static_cast<uint8_t>(u1 << 2);
+        u2 = static_cast<uint8_t>(u2 << 2);
+    }
+}
+
+inline void dequant_block_q6_k(const BlockQ6_K& blk, float* dst) {
+    const float d = fp16_to_fp32(blk.d);
+    const uint8_t* ql = blk.ql;
+    const uint8_t* qh = blk.qh;
+    const int8_t* sc = blk.scales;
+    for (int n = 0; n < 256; n += 128) {
+        for (int l = 0; l < 32; ++l) {
+            const int is = l / 16;
+            const int q1 = static_cast<int>((ql[l + 0] & 0x0Fu) | (((qh[l] >> 0) & 3u) << 4)) - 32;
+            const int q2 = static_cast<int>((ql[l + 32] & 0x0Fu) | (((qh[l] >> 2) & 3u) << 4)) - 32;
+            const int q3 = static_cast<int>((ql[l + 0] >> 4) | (((qh[l] >> 4) & 3u) << 4)) - 32;
+            const int q4 = static_cast<int>((ql[l + 32] >> 4) | (((qh[l] >> 6) & 3u) << 4)) - 32;
+            dst[l + 0] = d * static_cast<float>(sc[is + 0]) * static_cast<float>(q1);
+            dst[l + 32] = d * static_cast<float>(sc[is + 2]) * static_cast<float>(q2);
+            dst[l + 64] = d * static_cast<float>(sc[is + 4]) * static_cast<float>(q3);
+            dst[l + 96] = d * static_cast<float>(sc[is + 6]) * static_cast<float>(q4);
+        }
+        dst += 128;
+        ql += 64;
+        qh += 32;
+        sc += 8;
+    }
+}
+
+inline void dequant_block_iq2_xs(const BlockIQ2_XS& blk, float* dst) {
+    const float d = fp16_to_fp32(blk.d);
+    for (int ib32 = 0; ib32 < 8; ++ib32) {
+        const float db[2] = {
+            d * (0.5f + static_cast<float>(blk.scales[ib32] & 0x0Fu)) * 0.25f,
+            d * (0.5f + static_cast<float>(blk.scales[ib32] >> 4)) * 0.25f,
+        };
+        for (int l = 0; l < 4; ++l) {
+            const uint16_t q = blk.qs[4 * ib32 + l];
+            const uint64_t grid = kIQ2XSGrid[q & 511u];
+            const uint8_t signs = kSignsIQ2XS[q >> 9];
+            const float dl = db[l / 2];
+            for (int j = 0; j < 8; ++j) {
+                const float mag = static_cast<float>((grid >> (8 * j)) & 0xFFu);
+                const float s = (signs & (1u << j)) ? -1.0f : 1.0f;
+                dst[j] = dl * mag * s;
+            }
+            dst += 8;
+        }
+    }
+}
+
+inline void dequant_block_iq2_s(const BlockIQ2_S& blk, float* dst) {
+    const float d = fp16_to_fp32(blk.d);
+    const uint8_t* qs = blk.qs;
+    const uint8_t* signs = blk.qs + 32;
+    for (int ib32 = 0; ib32 < 8; ++ib32) {
+        const float db[2] = {
+            d * (0.5f + static_cast<float>(blk.scales[ib32] & 0x0Fu)) * 0.25f,
+            d * (0.5f + static_cast<float>(blk.scales[ib32] >> 4)) * 0.25f,
+        };
+        const uint32_t qh_byte = static_cast<uint32_t>(blk.qh[ib32]);
+        for (int l = 0; l < 4; ++l) {
+            const uint32_t grid_idx = static_cast<uint32_t>(qs[l]) |
+                                      ((qh_byte << (8 - 2 * l)) & 0x300u);
+            const uint64_t grid = kIQ2SGrid[grid_idx];
+            const uint8_t sg = signs[l];
+            const float dl = db[l / 2];
+            for (int j = 0; j < 8; ++j) {
+                const float mag = static_cast<float>((grid >> (8 * j)) & 0xFFu);
+                const float s = (sg & (1u << j)) ? -1.0f : 1.0f;
+                dst[j] = dl * mag * s;
+            }
+            dst += 8;
+        }
+        qs += 4;
+        signs += 4;
+    }
+}
+
+inline void dequant_block_iq3_xxs(const BlockIQ3_XXS& blk, float* dst) {
+    const float d = fp16_to_fp32(blk.d);
+    const uint8_t* qs = blk.qs;
+    const uint8_t* scales_and_signs = blk.qs + 64;
+    for (int ib32 = 0; ib32 < 8; ++ib32) {
+        uint32_t aux32 = 0;
+        std::memcpy(&aux32, scales_and_signs + 4 * ib32, sizeof(aux32));
+        const float db = d * (0.5f + static_cast<float>(aux32 >> 28)) * 0.5f;
+        for (int l = 0; l < 4; ++l) {
+            const uint8_t signs = kSignsIQ2XS[(aux32 >> (7 * l)) & 127u];
+            const uint32_t g1 = kIQ3XXSGrid[qs[2 * l + 0]];
+            const uint32_t g2 = kIQ3XXSGrid[qs[2 * l + 1]];
+            for (int j = 0; j < 4; ++j) {
+                const float m1 = static_cast<float>((g1 >> (8 * j)) & 0xFFu);
+                const float m2 = static_cast<float>((g2 >> (8 * j)) & 0xFFu);
+                const float s1 = (signs & (1u << (j + 0))) ? -1.0f : 1.0f;
+                const float s2 = (signs & (1u << (j + 4))) ? -1.0f : 1.0f;
+                dst[j + 0] = db * m1 * s1;
+                dst[j + 4] = db * m2 * s2;
+            }
+            dst += 8;
+        }
+        qs += 8;
+    }
+}
+
 inline void dequant_block_iq3_s(const BlockIQ3_S& blk, float* dst) {
     const float d = fp16_to_fp32(blk.d);
     const uint8_t* qs = blk.qs;
@@ -591,6 +724,326 @@ void avx2_q4_k_tile(const uint8_t* const row_ptrs[kRows], const float* const x_p
     }
 }
 
+inline __m256 avx2_iq_decode8_u64(uint64_t grid64, uint8_t signs, __m256i shifts, __m256i sign_mask) {
+    const __m128i g_bytes = _mm_cvtsi64_si128(static_cast<long long>(grid64));
+    const __m256 w_mag = _mm256_cvtepi32_ps(_mm256_cvtepu8_epi32(g_bytes));
+    const __m256i sb = _mm256_set1_epi32(static_cast<int>(signs));
+    const __m256i sbit = _mm256_and_si256(_mm256_sllv_epi32(sb, shifts), sign_mask);
+    return _mm256_xor_ps(w_mag, _mm256_castsi256_ps(sbit));
+}
+
+template <int kRows, int kTokens>
+void avx2_q5_k_tile(const uint8_t* const row_ptrs[kRows], const float* const x_ptrs[kTokens], int cols, float out[kRows][4]) {
+    const int nb = cols / 256;
+    const __m256i mask0f = _mm256_set1_epi32(0x0F);
+    const __m256i sixteen = _mm256_set1_epi32(16);
+    __m256 acc[kRows][kTokens];
+    for (int r = 0; r < kRows; ++r) {
+        for (int t = 0; t < kTokens; ++t) {
+            acc[r][t] = _mm256_setzero_ps();
+        }
+    }
+
+    for (int b = 0; b < nb; ++b) {
+        for (int c = 0; c < 4; ++c) {
+            __m256 x0[kTokens], x1[kTokens], x2[kTokens], x3[kTokens];
+            __m256 x4[kTokens], x5[kTokens], x6[kTokens], x7[kTokens];
+            for (int t = 0; t < kTokens; ++t) {
+                const float* xp = x_ptrs[t] + static_cast<size_t>(b) * 256 + static_cast<size_t>(c) * 64;
+                x0[t] = _mm256_loadu_ps(xp + 0);
+                x1[t] = _mm256_loadu_ps(xp + 8);
+                x2[t] = _mm256_loadu_ps(xp + 16);
+                x3[t] = _mm256_loadu_ps(xp + 24);
+                x4[t] = _mm256_loadu_ps(xp + 32);
+                x5[t] = _mm256_loadu_ps(xp + 40);
+                x6[t] = _mm256_loadu_ps(xp + 48);
+                x7[t] = _mm256_loadu_ps(xp + 56);
+            }
+            const int is = 2 * c;
+            const __m256i v_u1 = _mm256_set1_epi32(static_cast<int>(1u << (2 * c)));
+            const __m256i v_u2 = _mm256_set1_epi32(static_cast<int>(2u << (2 * c)));
+
+            for (int r = 0; r < kRows; ++r) {
+                const auto& blk = reinterpret_cast<const BlockQ5_K*>(row_ptrs[r])[b];
+                const float d_blk = fp16_to_fp32_f16c(blk.d);
+                const float dmin_blk = fp16_to_fp32_f16c(blk.dmin);
+                uint8_t sc1 = 0, m1 = 0, sc2 = 0, m2 = 0;
+                detail::get_scale_min_k4(is + 0, blk.scales, sc1, m1);
+                detail::get_scale_min_k4(is + 1, blk.scales, sc2, m2);
+                const __m256 vd1 = _mm256_set1_ps(d_blk * static_cast<float>(sc1));
+                const __m256 vnm1 = _mm256_set1_ps(-dmin_blk * static_cast<float>(m1));
+                const __m256 vd2 = _mm256_set1_ps(d_blk * static_cast<float>(sc2));
+                const __m256 vnm2 = _mm256_set1_ps(-dmin_blk * static_cast<float>(m2));
+
+                const uint8_t* q = blk.qs + static_cast<size_t>(c) * 32;
+                __m256 w[8];
+                for (int i = 0; i < 4; ++i) {
+                    const __m256i bi = _mm256_cvtepu8_epi32(_mm_loadl_epi64(reinterpret_cast<const __m128i*>(q + i * 8)));
+                    const __m256i hi = _mm256_cvtepu8_epi32(_mm_loadl_epi64(reinterpret_cast<const __m128i*>(blk.qh + i * 8)));
+                    const __m256i hb_lo = _mm256_and_si256(_mm256_cmpeq_epi32(_mm256_and_si256(hi, v_u1), v_u1), sixteen);
+                    const __m256i hb_hi = _mm256_and_si256(_mm256_cmpeq_epi32(_mm256_and_si256(hi, v_u2), v_u2), sixteen);
+                    const __m256i q_lo = _mm256_add_epi32(_mm256_and_si256(bi, mask0f), hb_lo);
+                    const __m256i q_hi = _mm256_add_epi32(_mm256_srli_epi32(bi, 4), hb_hi);
+                    w[i + 0] = _mm256_fmadd_ps(vd1, _mm256_cvtepi32_ps(q_lo), vnm1);
+                    w[i + 4] = _mm256_fmadd_ps(vd2, _mm256_cvtepi32_ps(q_hi), vnm2);
+                }
+
+                for (int t = 0; t < kTokens; ++t) {
+                    acc[r][t] = _mm256_fmadd_ps(w[0], x0[t], acc[r][t]);
+                    acc[r][t] = _mm256_fmadd_ps(w[1], x1[t], acc[r][t]);
+                    acc[r][t] = _mm256_fmadd_ps(w[2], x2[t], acc[r][t]);
+                    acc[r][t] = _mm256_fmadd_ps(w[3], x3[t], acc[r][t]);
+                    acc[r][t] = _mm256_fmadd_ps(w[4], x4[t], acc[r][t]);
+                    acc[r][t] = _mm256_fmadd_ps(w[5], x5[t], acc[r][t]);
+                    acc[r][t] = _mm256_fmadd_ps(w[6], x6[t], acc[r][t]);
+                    acc[r][t] = _mm256_fmadd_ps(w[7], x7[t], acc[r][t]);
+                }
+            }
+        }
+    }
+    for (int r = 0; r < kRows; ++r) {
+        for (int t = 0; t < kTokens; ++t) {
+            out[r][t] = hsum256_ps(acc[r][t]);
+        }
+    }
+}
+
+template <int kRows, int kTokens>
+void avx2_q6_k_tile(const uint8_t* const row_ptrs[kRows], const float* const x_ptrs[kTokens], int cols, float out[kRows][4]) {
+    const int nb = cols / 256;
+    const __m256i mask0f = _mm256_set1_epi32(0x0F);
+    const __m256i mask03 = _mm256_set1_epi32(0x03);
+    const __m256i thirty_two = _mm256_set1_epi32(32);
+    __m256 acc[kRows][kTokens];
+    for (int r = 0; r < kRows; ++r) {
+        for (int t = 0; t < kTokens; ++t) {
+            acc[r][t] = _mm256_setzero_ps();
+        }
+    }
+
+    for (int b = 0; b < nb; ++b) {
+        for (int n = 0; n < 2; ++n) {
+            for (int quarter = 0; quarter < 4; ++quarter) {
+                __m256 xs[kTokens][4];
+                for (int t = 0; t < kTokens; ++t) {
+                    const float* xp = x_ptrs[t] + static_cast<size_t>(b) * 256 +
+                                      static_cast<size_t>(n) * 128 + static_cast<size_t>(quarter) * 32;
+                    xs[t][0] = _mm256_loadu_ps(xp + 0);
+                    xs[t][1] = _mm256_loadu_ps(xp + 8);
+                    xs[t][2] = _mm256_loadu_ps(xp + 16);
+                    xs[t][3] = _mm256_loadu_ps(xp + 24);
+                }
+                const int ql_off = n * 64 + (quarter & 1) * 32;
+                const int qh_off = n * 32;
+                const int qh_shift = quarter * 2;
+                const bool hi_nib = (quarter >= 2);
+                const int sc_base = n * 8 + quarter * 2;
+
+                for (int r = 0; r < kRows; ++r) {
+                    const auto& blk = reinterpret_cast<const BlockQ6_K*>(row_ptrs[r])[b];
+                    const float d = fp16_to_fp32_f16c(blk.d);
+                    const __m256 vds0 = _mm256_set1_ps(d * static_cast<float>(blk.scales[sc_base + 0]));
+                    const __m256 vds1 = _mm256_set1_ps(d * static_cast<float>(blk.scales[sc_base + 1]));
+
+                    for (int i = 0; i < 4; ++i) {
+                        const __m256i ql8 = _mm256_cvtepu8_epi32(
+                            _mm_loadl_epi64(reinterpret_cast<const __m128i*>(blk.ql + ql_off + i * 8)));
+                        const __m256i qh8 = _mm256_cvtepu8_epi32(
+                            _mm_loadl_epi64(reinterpret_cast<const __m128i*>(blk.qh + qh_off + i * 8)));
+                        const __m256i lo4 = hi_nib ? _mm256_srli_epi32(ql8, 4) : _mm256_and_si256(ql8, mask0f);
+                        const __m256i hi2 = _mm256_slli_epi32(
+                            _mm256_and_si256(_mm256_srli_epi32(qh8, qh_shift), mask03), 4);
+                        const __m256i q_i = _mm256_sub_epi32(_mm256_or_si256(lo4, hi2), thirty_two);
+                        const __m256 w = _mm256_mul_ps(_mm256_cvtepi32_ps(q_i), (i < 2) ? vds0 : vds1);
+                        for (int t = 0; t < kTokens; ++t) {
+                            acc[r][t] = _mm256_fmadd_ps(w, xs[t][i], acc[r][t]);
+                        }
+                    }
+                }
+            }
+        }
+    }
+    for (int r = 0; r < kRows; ++r) {
+        for (int t = 0; t < kTokens; ++t) {
+            out[r][t] = hsum256_ps(acc[r][t]);
+        }
+    }
+}
+
+template <int kRows, int kTokens>
+void avx2_iq2_xs_tile(const uint8_t* const row_ptrs[kRows], const float* const x_ptrs[kTokens], int cols, float out[kRows][4]) {
+    const int nb = cols / 256;
+    const __m256i shifts = _mm256_set_epi32(24, 25, 26, 27, 28, 29, 30, 31);
+    const __m256i sign_mask = _mm256_set1_epi32(static_cast<int>(0x80000000u));
+    __m256 acc[kRows][kTokens];
+    for (int r = 0; r < kRows; ++r) {
+        for (int t = 0; t < kTokens; ++t) {
+            acc[r][t] = _mm256_setzero_ps();
+        }
+    }
+
+    for (int b = 0; b < nb; ++b) {
+        for (int ib32 = 0; ib32 < 8; ++ib32) {
+            __m256 xs[kTokens][4];
+            for (int t = 0; t < kTokens; ++t) {
+                const float* xp = x_ptrs[t] + static_cast<size_t>(b) * 256 + static_cast<size_t>(ib32) * 32;
+                xs[t][0] = _mm256_loadu_ps(xp + 0);
+                xs[t][1] = _mm256_loadu_ps(xp + 8);
+                xs[t][2] = _mm256_loadu_ps(xp + 16);
+                xs[t][3] = _mm256_loadu_ps(xp + 24);
+            }
+            for (int r = 0; r < kRows; ++r) {
+                const auto& blk = reinterpret_cast<const BlockIQ2_XS*>(row_ptrs[r])[b];
+                const float d4 = fp16_to_fp32_f16c(blk.d) * 0.25f;
+                const uint8_t sc = blk.scales[ib32];
+                const __m256 vdb0 = _mm256_set1_ps(d4 * (0.5f + static_cast<float>(sc & 0x0Fu)));
+                const __m256 vdb1 = _mm256_set1_ps(d4 * (0.5f + static_cast<float>(sc >> 4)));
+                const uint16_t* q2 = blk.qs + static_cast<size_t>(ib32) * 4;
+
+                __m256 p0[kTokens], p1[kTokens];
+                for (int t = 0; t < kTokens; ++t) {
+                    p0[t] = _mm256_setzero_ps();
+                    p1[t] = _mm256_setzero_ps();
+                }
+                for (int l = 0; l < 2; ++l) {
+                    const __m256 w0 = avx2_iq_decode8_u64(kIQ2XSGrid[q2[l] & 511u], kSignsIQ2XS[q2[l] >> 9], shifts, sign_mask);
+                    const __m256 w1 = avx2_iq_decode8_u64(kIQ2XSGrid[q2[l + 2] & 511u], kSignsIQ2XS[q2[l + 2] >> 9], shifts, sign_mask);
+                    for (int t = 0; t < kTokens; ++t) {
+                        p0[t] = _mm256_fmadd_ps(w0, xs[t][l], p0[t]);
+                        p1[t] = _mm256_fmadd_ps(w1, xs[t][l + 2], p1[t]);
+                    }
+                }
+                for (int t = 0; t < kTokens; ++t) {
+                    acc[r][t] = _mm256_fmadd_ps(vdb0, p0[t], acc[r][t]);
+                    acc[r][t] = _mm256_fmadd_ps(vdb1, p1[t], acc[r][t]);
+                }
+            }
+        }
+    }
+    for (int r = 0; r < kRows; ++r) {
+        for (int t = 0; t < kTokens; ++t) {
+            out[r][t] = hsum256_ps(acc[r][t]);
+        }
+    }
+}
+
+template <int kRows, int kTokens>
+void avx2_iq2_s_tile(const uint8_t* const row_ptrs[kRows], const float* const x_ptrs[kTokens], int cols, float out[kRows][4]) {
+    const int nb = cols / 256;
+    const __m256i shifts = _mm256_set_epi32(24, 25, 26, 27, 28, 29, 30, 31);
+    const __m256i sign_mask = _mm256_set1_epi32(static_cast<int>(0x80000000u));
+    __m256 acc[kRows][kTokens];
+    for (int r = 0; r < kRows; ++r) {
+        for (int t = 0; t < kTokens; ++t) {
+            acc[r][t] = _mm256_setzero_ps();
+        }
+    }
+
+    for (int b = 0; b < nb; ++b) {
+        for (int ib32 = 0; ib32 < 8; ++ib32) {
+            __m256 xs[kTokens][4];
+            for (int t = 0; t < kTokens; ++t) {
+                const float* xp = x_ptrs[t] + static_cast<size_t>(b) * 256 + static_cast<size_t>(ib32) * 32;
+                xs[t][0] = _mm256_loadu_ps(xp + 0);
+                xs[t][1] = _mm256_loadu_ps(xp + 8);
+                xs[t][2] = _mm256_loadu_ps(xp + 16);
+                xs[t][3] = _mm256_loadu_ps(xp + 24);
+            }
+            for (int r = 0; r < kRows; ++r) {
+                const auto& blk = reinterpret_cast<const BlockIQ2_S*>(row_ptrs[r])[b];
+                const float d4 = fp16_to_fp32_f16c(blk.d) * 0.25f;
+                const uint8_t sc = blk.scales[ib32];
+                const __m256 vdb0 = _mm256_set1_ps(d4 * (0.5f + static_cast<float>(sc & 0x0Fu)));
+                const __m256 vdb1 = _mm256_set1_ps(d4 * (0.5f + static_cast<float>(sc >> 4)));
+                const uint32_t qh = static_cast<uint32_t>(blk.qh[ib32]);
+                const uint8_t* qs = blk.qs + static_cast<size_t>(ib32) * 4;
+                const uint8_t* signs = blk.qs + 32 + static_cast<size_t>(ib32) * 4;
+
+                __m256 p0[kTokens], p1[kTokens];
+                for (int t = 0; t < kTokens; ++t) {
+                    p0[t] = _mm256_setzero_ps();
+                    p1[t] = _mm256_setzero_ps();
+                }
+                for (int l = 0; l < 2; ++l) {
+                    const uint32_t idx0 = static_cast<uint32_t>(qs[l]) | ((qh << (8 - 2 * l)) & 0x300u);
+                    const uint32_t idx1 = static_cast<uint32_t>(qs[l + 2]) | ((qh << (4 - 2 * l)) & 0x300u);
+                    const __m256 w0 = avx2_iq_decode8_u64(kIQ2SGrid[idx0], signs[l], shifts, sign_mask);
+                    const __m256 w1 = avx2_iq_decode8_u64(kIQ2SGrid[idx1], signs[l + 2], shifts, sign_mask);
+                    for (int t = 0; t < kTokens; ++t) {
+                        p0[t] = _mm256_fmadd_ps(w0, xs[t][l], p0[t]);
+                        p1[t] = _mm256_fmadd_ps(w1, xs[t][l + 2], p1[t]);
+                    }
+                }
+                for (int t = 0; t < kTokens; ++t) {
+                    acc[r][t] = _mm256_fmadd_ps(vdb0, p0[t], acc[r][t]);
+                    acc[r][t] = _mm256_fmadd_ps(vdb1, p1[t], acc[r][t]);
+                }
+            }
+        }
+    }
+    for (int r = 0; r < kRows; ++r) {
+        for (int t = 0; t < kTokens; ++t) {
+            out[r][t] = hsum256_ps(acc[r][t]);
+        }
+    }
+}
+
+template <int kRows, int kTokens>
+void avx2_iq3_xxs_tile(const uint8_t* const row_ptrs[kRows], const float* const x_ptrs[kTokens], int cols, float out[kRows][4]) {
+    const int nb = cols / 256;
+    const __m256i shifts = _mm256_set_epi32(24, 25, 26, 27, 28, 29, 30, 31);
+    const __m256i sign_mask = _mm256_set1_epi32(static_cast<int>(0x80000000u));
+    __m256 acc[kRows][kTokens];
+    for (int r = 0; r < kRows; ++r) {
+        for (int t = 0; t < kTokens; ++t) {
+            acc[r][t] = _mm256_setzero_ps();
+        }
+    }
+
+    for (int b = 0; b < nb; ++b) {
+        for (int ib32 = 0; ib32 < 8; ++ib32) {
+            __m256 xs[kTokens][4];
+            for (int t = 0; t < kTokens; ++t) {
+                const float* xp = x_ptrs[t] + static_cast<size_t>(b) * 256 + static_cast<size_t>(ib32) * 32;
+                xs[t][0] = _mm256_loadu_ps(xp + 0);
+                xs[t][1] = _mm256_loadu_ps(xp + 8);
+                xs[t][2] = _mm256_loadu_ps(xp + 16);
+                xs[t][3] = _mm256_loadu_ps(xp + 24);
+            }
+            for (int r = 0; r < kRows; ++r) {
+                const auto& blk = reinterpret_cast<const BlockIQ3_XXS*>(row_ptrs[r])[b];
+                const float d2 = fp16_to_fp32_f16c(blk.d) * 0.5f;
+                uint32_t aux32 = 0;
+                std::memcpy(&aux32, blk.qs + 64 + static_cast<size_t>(ib32) * 4, sizeof(aux32));
+                const __m256 vdb = _mm256_set1_ps(d2 * (0.5f + static_cast<float>(aux32 >> 28)));
+                const uint8_t* qs = blk.qs + static_cast<size_t>(ib32) * 8;
+
+                __m256 p[kTokens];
+                for (int t = 0; t < kTokens; ++t) {
+                    p[t] = _mm256_setzero_ps();
+                }
+                for (int l = 0; l < 4; ++l) {
+                    const uint64_t g64 = static_cast<uint64_t>(kIQ3XXSGrid[qs[2 * l + 0]]) |
+                                         (static_cast<uint64_t>(kIQ3XXSGrid[qs[2 * l + 1]]) << 32);
+                    const uint8_t signs = kSignsIQ2XS[(aux32 >> (7 * l)) & 127u];
+                    const __m256 w = avx2_iq_decode8_u64(g64, signs, shifts, sign_mask);
+                    for (int t = 0; t < kTokens; ++t) {
+                        p[t] = _mm256_fmadd_ps(w, xs[t][l], p[t]);
+                    }
+                }
+                for (int t = 0; t < kTokens; ++t) {
+                    acc[r][t] = _mm256_fmadd_ps(vdb, p[t], acc[r][t]);
+                }
+            }
+        }
+    }
+    for (int r = 0; r < kRows; ++r) {
+        for (int t = 0; t < kTokens; ++t) {
+            out[r][t] = hsum256_ps(acc[r][t]);
+        }
+    }
+}
+
 template <int kRows, int kTokens>
 void avx2_iq3_s_tile(const uint8_t* const row_ptrs[kRows], const float* const x_ptrs[kTokens], int cols, float out[kRows][4]) {
     const int nb = cols / 256;
@@ -718,8 +1171,13 @@ void avx2_dispatch_tile(GGMLType type, const uint8_t* const row_ptrs[kRows], con
         case GGMLType::BF16:   avx2_bf16_tile<kRows, kTokens>(row_ptrs, x_ptrs, cols, out); break;
         case GGMLType::Q4_0:   avx2_q4_0_tile<kRows, kTokens>(row_ptrs, x_ptrs, cols, out); break;
         case GGMLType::Q8_0:   avx2_q8_0_tile<kRows, kTokens>(row_ptrs, x_ptrs, cols, out); break;
-        case GGMLType::Q4_K:   avx2_q4_k_tile<kRows, kTokens>(row_ptrs, x_ptrs, cols, out); break;
-        case GGMLType::IQ3_S:  avx2_iq3_s_tile<kRows, kTokens>(row_ptrs, x_ptrs, cols, out); break;
+        case GGMLType::Q4_K:    avx2_q4_k_tile<kRows, kTokens>(row_ptrs, x_ptrs, cols, out); break;
+        case GGMLType::Q5_K:    avx2_q5_k_tile<kRows, kTokens>(row_ptrs, x_ptrs, cols, out); break;
+        case GGMLType::Q6_K:    avx2_q6_k_tile<kRows, kTokens>(row_ptrs, x_ptrs, cols, out); break;
+        case GGMLType::IQ2_XS:  avx2_iq2_xs_tile<kRows, kTokens>(row_ptrs, x_ptrs, cols, out); break;
+        case GGMLType::IQ2_S:   avx2_iq2_s_tile<kRows, kTokens>(row_ptrs, x_ptrs, cols, out); break;
+        case GGMLType::IQ3_XXS: avx2_iq3_xxs_tile<kRows, kTokens>(row_ptrs, x_ptrs, cols, out); break;
+        case GGMLType::IQ3_S:   avx2_iq3_s_tile<kRows, kTokens>(row_ptrs, x_ptrs, cols, out); break;
         case GGMLType::IQ4_XS: avx2_iq4_xs_tile<kRows, kTokens>(row_ptrs, x_ptrs, cols, out); break;
         default:
             for (int r = 0; r < kRows; ++r) {
@@ -986,6 +1444,46 @@ void dequant_row(GGMLType type, const void* src, float* dst, int cols) {
             }
             break;
         }
+        case GGMLType::Q5_K: {
+            const int nb = cols / 256;
+            const auto* blks = static_cast<const BlockQ5_K*>(src);
+            for (int b = 0; b < nb; ++b) {
+                dequant_block_q5_k(blks[b], dst + static_cast<size_t>(b) * 256);
+            }
+            break;
+        }
+        case GGMLType::Q6_K: {
+            const int nb = cols / 256;
+            const auto* blks = static_cast<const BlockQ6_K*>(src);
+            for (int b = 0; b < nb; ++b) {
+                dequant_block_q6_k(blks[b], dst + static_cast<size_t>(b) * 256);
+            }
+            break;
+        }
+        case GGMLType::IQ2_XS: {
+            const int nb = cols / 256;
+            const auto* blks = static_cast<const BlockIQ2_XS*>(src);
+            for (int b = 0; b < nb; ++b) {
+                dequant_block_iq2_xs(blks[b], dst + static_cast<size_t>(b) * 256);
+            }
+            break;
+        }
+        case GGMLType::IQ2_S: {
+            const int nb = cols / 256;
+            const auto* blks = static_cast<const BlockIQ2_S*>(src);
+            for (int b = 0; b < nb; ++b) {
+                dequant_block_iq2_s(blks[b], dst + static_cast<size_t>(b) * 256);
+            }
+            break;
+        }
+        case GGMLType::IQ3_XXS: {
+            const int nb = cols / 256;
+            const auto* blks = static_cast<const BlockIQ3_XXS*>(src);
+            for (int b = 0; b < nb; ++b) {
+                dequant_block_iq3_xxs(blks[b], dst + static_cast<size_t>(b) * 256);
+            }
+            break;
+        }
         case GGMLType::IQ3_S: {
             const int nb = cols / 256;
             const auto* blks = static_cast<const BlockIQ3_S*>(src);
@@ -1046,6 +1544,21 @@ float dot_row_scalar(GGMLType type, const void* w_row, const float* x, int cols)
             break;
         case GGMLType::Q4_K:
             acc = dot_blocked_scalar<BlockQ4_K, 256>(w_row, x, cols, dequant_block_q4_k);
+            break;
+        case GGMLType::Q5_K:
+            acc = dot_blocked_scalar<BlockQ5_K, 256>(w_row, x, cols, dequant_block_q5_k);
+            break;
+        case GGMLType::Q6_K:
+            acc = dot_blocked_scalar<BlockQ6_K, 256>(w_row, x, cols, dequant_block_q6_k);
+            break;
+        case GGMLType::IQ2_XS:
+            acc = dot_blocked_scalar<BlockIQ2_XS, 256>(w_row, x, cols, dequant_block_iq2_xs);
+            break;
+        case GGMLType::IQ2_S:
+            acc = dot_blocked_scalar<BlockIQ2_S, 256>(w_row, x, cols, dequant_block_iq2_s);
+            break;
+        case GGMLType::IQ3_XXS:
+            acc = dot_blocked_scalar<BlockIQ3_XXS, 256>(w_row, x, cols, dequant_block_iq3_xxs);
             break;
         case GGMLType::IQ3_S:
             acc = dot_blocked_scalar<BlockIQ3_S, 256>(w_row, x, cols, dequant_block_iq3_s);
