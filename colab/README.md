@@ -47,47 +47,55 @@ Verified directly from `AtomicChat/Qwen4-35B-A3B-Uncensored-GGUF` (`config.json`
 
 The official **[`google-colab-cli`](https://github.com/googlecolab/google-colab-cli)** logs into your Google Colab Ultra account via OAuth2, spins up a **G4** runtime from your terminal, and tunnels `127.0.0.1:8080` directly over encrypted Colab WebSocket-SSH — **no ngrok or public Cloudflare tunnel required**.
 
-> **Windows users:** `google-colab-cli` officially targets Linux/macOS, so run the `colab` commands inside **WSL2 (Ubuntu)** on Windows. WSL2 automatically bridges `127.0.0.1:8080` to Windows, so Windows PowerShell (`opencode`, `pi`, and `q4 --url http://127.0.0.1:8080`) connects directly to `http://127.0.0.1:8080`!
+> **Windows PowerShell supported:** `google-colab-cli` v0.8.1+ runs natively in Windows PowerShell with Windows OpenSSH (`ssh.exe`), or in WSL2 / Linux / macOS.
 
-### Step 1 — Install `google-colab-cli` and Login (Ultra Account)
+### Step 1 — Install / Upgrade `google-colab-cli` and Login (Ultra Account)
 
-```bash
-# Inside Linux, macOS, or Windows WSL2:
+```powershell
+# Install (or upgrade from <=0.7.5 to 0.8.1+ for `colab logout` and Colab SSH fixes):
 uv tool install google-colab-cli
-# (or: pip install google-colab-cli)
+uv tool upgrade google-colab-cli
 
-# First command opens your browser for OAuth2 login to your Google Colab Ultra account:
+# Switch accounts (if logged into another Google account):
+colab logout
+
+# Opens your browser for OAuth2 login to your Google Colab Ultra account and starts a G4 GPU:
 colab new -s q4-basalt --gpu G4
 colab status -s q4-basalt
+colab usage
 ```
-
-*(To switch accounts later, run `colab logout`.)*
 
 ### Step 2 — Launch Basalt + AtomicChat Uncensored & Open Local Port Forward
 
-From the root of your `Q4ENGINE` clone (inside Linux/macOS/WSL2):
+From the root of your `Q4ENGINE` clone:
 
-```bash
+**Windows PowerShell:**
+```powershell
 # Default: NVFP4 (~34.4 GB pack), 512K context, Google Drive pack cache:
-./colab/connect_colab.sh --drive
+.\colab\connect_colab.ps1 -Drive
 
 # Or for 1M full context:
-./colab/connect_colab.sh --drive --max-context 1048576
+.\colab\connect_colab.ps1 -Drive -MaxContext 1048576
 
 # Or for maximum near-BF16 MXFP8 (~61.9 GB pack):
-./colab/connect_colab.sh --drive --pack mxfp8 --max-context 262144
+.\colab\connect_colab.ps1 -Drive -Pack mxfp8 -MaxContext 262144
 ```
 
-What `connect_colab.sh` does automatically:
+**Linux / macOS / WSL2:**
+```bash
+./colab/connect_colab.sh --drive
+```
+
+What the launcher does automatically:
 1. Reuses or creates Colab session `q4-basalt` on `--gpu G4`.
-2. Mounts Google Drive (`--drive`) so built `.basalt` packs persist across sessions.
+2. Mounts Google Drive (`-Drive` / `--drive`) so built `.basalt` packs persist across sessions.
 3. Uploads and executes `colab/setup_basalt.sh` on the G4 VM (installs/builds `jesdga95/basalt`, packs `AtomicChat/Qwen4-35B-A3B-Uncensored` + DFlash 2 if not cached, and starts `bin/basalt serve`).
 4. Opens encrypted SSH local port forwarding (`127.0.0.1:8080 -> Colab:8080`).
 
 ### Step 3 — Stop the Runtime When Done (Save CCUs!)
 
-```bash
-./colab/connect_colab.sh --stop
+```powershell
+.\colab\connect_colab.ps1 -Stop
 # or directly:
 colab stop -s q4-basalt
 ```
@@ -190,7 +198,8 @@ q4 --url https://<your-tunnel>.trycloudflare.com --api-key <BASALT_API_KEY>
 | File | Purpose |
 | --- | --- |
 | [`colab/setup_basalt.sh`](setup_basalt.sh) | Installs/builds `jesdga95/basalt` on Colab G4, packs `AtomicChat/Qwen4-35B-A3B-Uncensored` (`nvfp4` or `mxfp8`) + DFlash 2, caches to Drive, and launches `basalt serve` |
-| [`colab/connect_colab.sh`](connect_colab.sh) | Local `google-colab-cli` launcher + encrypted OpenSSH `-L 8080:127.0.0.1:8080` tunnel (Linux/macOS/WSL2) |
+| [`colab/connect_colab.ps1`](connect_colab.ps1) | Native Windows PowerShell `google-colab-cli` launcher + encrypted OpenSSH `-L 8080:127.0.0.1:8080` tunnel |
+| [`colab/connect_colab.sh`](connect_colab.sh) | Linux/macOS/WSL2 `google-colab-cli` launcher + encrypted OpenSSH `-L 8080:127.0.0.1:8080` tunnel |
 | [`colab/qwen4_basalt_colab.ipynb`](qwen4_basalt_colab.ipynb) | Browser-ready Google Colab G4 notebook with Drive caching + optional `cloudflared` quick tunnel |
 | [`colab/basalt_config.template.json`](basalt_config.template.json) | Reference Basalt v2 server config tuned for G4 96 GB |
 | [`colab/clients/opencode.json`](clients/opencode.json) | Ready-to-use OpenCode provider config |
