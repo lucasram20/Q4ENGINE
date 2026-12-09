@@ -42,8 +42,10 @@ struct TensorFootprint {
     size_t lm_head_bytes = 0;
     size_t mtp_dense_bytes = 0;
     size_t total_expert_bytes = 0;
-    size_t max_expert_slot_bytes = 0;
-    size_t total_expert_slots = 0;
+    size_t trunk_expert_slot_bytes = 0;
+    size_t mtp_expert_slot_bytes = 0;
+    size_t trunk_expert_slots = 0;
+    size_t mtp_expert_slots = 0;
 };
 
 TensorFootprint measure_tensor_footprint(const GGUFReader& r, const Qwen4Config& cfg) {
@@ -76,9 +78,11 @@ TensorFootprint measure_tensor_footprint(const GGUFReader& r, const Qwen4Config&
     }
 
     const int total_layers = cfg.n_layers + (cfg.has_mtp ? 1 : 0);
-    fp.total_expert_slots = static_cast<size_t>(total_layers) * static_cast<size_t>(cfg.n_expert);
+    fp.trunk_expert_slots = static_cast<size_t>(cfg.n_layers) * static_cast<size_t>(cfg.n_expert);
+    fp.mtp_expert_slots = cfg.has_mtp ? static_cast<size_t>(cfg.n_expert) : 0ULL;
 
-    size_t max_raw_slot = 0;
+    size_t max_trunk_raw_slot = 0;
+    size_t max_mtp_raw_slot = 0;
     for (int l = 0; l < total_layers; ++l) {
         const std::string p = "blk." + std::to_string(l) + ".";
         const TensorDesc* tg = r.find_tensor(p + "ffn_gate_exps.weight");
@@ -91,10 +95,17 @@ TensorFootprint measure_tensor_footprint(const GGUFReader& r, const Qwen4Config&
             const size_t up_off = align_up_sz(gb, 256ULL);
             const size_t down_off = align_up_sz(up_off + ub, 256ULL);
             const size_t slot_used = down_off + db;
-            max_raw_slot = std::max(max_raw_slot, slot_used);
+            if (l < cfg.n_layers) {
+                max_trunk_raw_slot = std::max(max_trunk_raw_slot, slot_used);
+            } else {
+                max_mtp_raw_slot = std::max(max_mtp_raw_slot, slot_used);
+            }
         }
     }
-    fp.max_expert_slot_bytes = max_raw_slot > 0 ? align_up_sz(max_raw_slot, 4096ULL) : 4096ULL;
+    fp.trunk_expert_slot_bytes =
+        max_trunk_raw_slot > 0 ? align_up_sz(max_trunk_raw_slot, 4096ULL) : 4096ULL;
+    fp.mtp_expert_slot_bytes =
+        (cfg.has_mtp && max_mtp_raw_slot > 0) ? align_up_sz(max_mtp_raw_slot, 4096ULL) : 0ULL;
     return fp;
 }
 
@@ -160,6 +171,48 @@ double bytes_to_mib(size_t bytes) {
 
 } // namespace
 
+RamPoolSplit compute_ram_pool_split(size_t ram_budget_bytes,
+                                    size_t trunk_slot_bytes,
+                                    size_t mtp_slot_bytes,
+                                    bool has_mtp,
+                                    size_t min_mtp_batch) {
+    RamPoolSplit res;
+    if (trunk_slot_bytes == 0 || ram_budget_bytes < trunk_slot_bytes) {
+        return res;
+    }
+    if (!has_mtp || mtp_slot_bytes == 0) {
+        res.trunk_slots = ram_budget_bytes / trunk_slot_bytes;
+        res.total_bytes = res.trunk_slots * trunk_slot_bytes;
+        return res;
+    }
+
+    const size_t mtp_cap_16th = std::min<size_t>(32ULL * mtp_slot_bytes, ram_budget_bytes / 16ULL);
+    size_t mtp_slots = mtp_cap_16th / mtp_slot_bytes;
+
+    const size_t safe_batch = std::max<size_t>(1ULL, std::min<size_t>(min_mtp_batch, 8ULL));
+    if (mtp_slots < safe_batch &&
+        ram_budget_bytes >= safe_batch * mtp_slot_bytes + safe_batch * trunk_slot_bytes) {
+        mtp_slots = safe_batch;
+    } else if (mtp_slots == 0 && ram_budget_bytes >= mtp_slot_bytes + trunk_slot_bytes) {
+        mtp_slots = 1;
+    }
+
+    const size_t mtp_bytes = mtp_slots * mtp_slot_bytes;
+    const size_t rem_bytes = ram_budget_bytes - mtp_bytes;
+    const size_t trunk_slots = rem_bytes / trunk_slot_bytes;
+    if (trunk_slots == 0) {
+        res.mtp_slots = 0;
+        res.trunk_slots = ram_budget_bytes / trunk_slot_bytes;
+        res.total_bytes = res.trunk_slots * trunk_slot_bytes;
+        return res;
+    }
+
+    res.mtp_slots = mtp_slots;
+    res.trunk_slots = trunk_slots;
+    res.total_bytes = mtp_bytes + trunk_slots * trunk_slot_bytes;
+    return res;
+}
+
 Status plan_memory_budgets_for_probe(const GGUFReader& r,
                                      const Qwen4Config& cfg,
                                      size_t vram_total,
@@ -170,7 +223,8 @@ Status plan_memory_budgets_for_probe(const GGUFReader& r,
                                      size_t req_ram_mb,
                                      size_t req_vram_reserve_mb,
                                      bool allow_mtp,
-                                     MemoryPlan& out) {
+                                     MemoryPlan& out,
+                                     bool force_lm_head_cpu) {
     out = MemoryPlan{};
     out.vram_total_bytes = vram_total;
     out.vram_free_bytes = vram_free;
@@ -197,6 +251,8 @@ Status plan_memory_budgets_for_probe(const GGUFReader& r,
     const size_t max_safe_ram = ram_avail - ram_reserve_bytes;
 
     const TensorFootprint fp = measure_tensor_footprint(r, cfg);
+    out.trunk_expert_slot_bytes = fp.trunk_expert_slot_bytes;
+    out.mtp_expert_slot_bytes = fp.mtp_expert_slot_bytes;
 
     size_t target_ram_bytes = 0;
     if (req_ram_mb == 0) {
@@ -204,11 +260,22 @@ Status plan_memory_budgets_for_probe(const GGUFReader& r,
     } else {
         target_ram_bytes = std::min(req_ram_mb * kMiB, max_safe_ram);
     }
-    const size_t max_useful_ram = fp.total_expert_slots * fp.max_expert_slot_bytes;
+    const size_t useful_mtp_slots = std::min<size_t>(32ULL, fp.mtp_expert_slots);
+    const size_t max_useful_ram =
+        fp.trunk_expert_slots * fp.trunk_expert_slot_bytes +
+        useful_mtp_slots * fp.mtp_expert_slot_bytes;
     target_ram_bytes = std::min(target_ram_bytes, max_useful_ram);
-    out.ram_arena_bytes = (target_ram_bytes / fp.max_expert_slot_bytes) * fp.max_expert_slot_bytes;
-    if (out.ram_arena_bytes == 0) {
-        return Status::error("Available RAM after OS reserve is smaller than one expert slot");
+
+    const size_t min_mtp_batch =
+        static_cast<size_t>(std::max(1, std::min(cfg.n_expert_used, cfg.n_expert)));
+    const RamPoolSplit ram_split = compute_ram_pool_split(
+        target_ram_bytes, fp.trunk_expert_slot_bytes, fp.mtp_expert_slot_bytes,
+        cfg.has_mtp, min_mtp_batch);
+    out.ram_arena_bytes = ram_split.total_bytes;
+    out.ram_trunk_expert_slots = ram_split.trunk_slots;
+    out.ram_mtp_expert_slots = ram_split.mtp_slots;
+    if (out.ram_arena_bytes == 0 || out.ram_trunk_expert_slots == 0) {
+        return Status::error("Available RAM after OS reserve is smaller than one trunk expert slot");
     }
 
     int eff_ctx = req_ctx;
@@ -218,7 +285,7 @@ Status plan_memory_budgets_for_probe(const GGUFReader& r,
     eff_ctx = std::max(1, eff_ctx);
 
     bool mtp_gpu = (cfg.has_mtp && allow_mtp);
-    bool lm_gpu = true;
+    bool lm_gpu = !force_lm_head_cpu;
 
     auto fixed_for = [&](int ctx, bool use_lm, bool use_mtp) -> size_t {
         return fp.trunk_dense_bytes +
@@ -232,10 +299,10 @@ Status plan_memory_budgets_for_probe(const GGUFReader& r,
 
     if (fixed <= vram_usable) {
         const size_t remaining = vram_usable - fixed;
-        const size_t cap = fp.total_expert_slots * fp.max_expert_slot_bytes;
+        const size_t cap = fp.trunk_expert_slots * fp.trunk_expert_slot_bytes;
         const size_t raw_hot = std::min(remaining, cap);
         out.vram_hot_expert_bytes =
-            (raw_hot / fp.max_expert_slot_bytes) * fp.max_expert_slot_bytes;
+            (raw_hot / fp.trunk_expert_slot_bytes) * fp.trunk_expert_slot_bytes;
     } else {
         out.vram_hot_expert_bytes = 0;
         warnings.emplace_back("shrunk Tier-1 hot experts to 0 MiB");
@@ -282,21 +349,40 @@ Status plan_memory_budgets_for_probe(const GGUFReader& r,
     out.effective_ctx = eff_ctx;
 
     const size_t vram_slots =
-        fp.max_expert_slot_bytes > 0 ? (out.vram_hot_expert_bytes / fp.max_expert_slot_bytes) : 0ULL;
-    const size_t ram_slots =
-        fp.max_expert_slot_bytes > 0 ? (out.ram_arena_bytes / fp.max_expert_slot_bytes) : 0ULL;
+        fp.trunk_expert_slot_bytes > 0 ? (out.vram_hot_expert_bytes / fp.trunk_expert_slot_bytes) : 0ULL;
+    out.vram_hot_expert_slots = vram_slots;
 
-    char sum_buf[512];
-    std::snprintf(
-        sum_buf, sizeof(sum_buf),
-        "VRAM free=%.1f/%.1f MiB (reserve=%.1f MiB): fixed=%.1f MiB, hot_experts=%.1f MiB (%zu slots), "
-        "RAM arena=%.1f MiB (%zu slots, avail=%.1f MiB), lm_head=%s, mtp=%s, ctx=%d",
-        bytes_to_mib(vram_free), bytes_to_mib(vram_total), bytes_to_mib(vram_reserve_bytes),
-        bytes_to_mib(out.vram_fixed_bytes), bytes_to_mib(out.vram_hot_expert_bytes), vram_slots,
-        bytes_to_mib(out.ram_arena_bytes), ram_slots, bytes_to_mib(ram_avail),
-        out.lm_head_on_gpu ? "GPU" : "CPU",
-        out.mtp_dense_on_gpu ? "GPU" : "OFF",
-        out.effective_ctx);
+    char sum_buf[768];
+    if (cfg.has_mtp && fp.mtp_expert_slot_bytes > 0) {
+        std::snprintf(
+            sum_buf, sizeof(sum_buf),
+            "VRAM free=%.1f/%.1f MiB (reserve=%.1f MiB): fixed=%.1f MiB, "
+            "hot_experts=%.1f MiB (%zu trunk slots @ %.2f MiB), "
+            "RAM arena=%.1f MiB (%zu trunk + %zu mtp slots, avail=%.1f MiB), "
+            "lm_head=%s, mtp=%s, ctx=%d",
+            bytes_to_mib(vram_free), bytes_to_mib(vram_total), bytes_to_mib(vram_reserve_bytes),
+            bytes_to_mib(out.vram_fixed_bytes), bytes_to_mib(out.vram_hot_expert_bytes),
+            vram_slots, bytes_to_mib(fp.trunk_expert_slot_bytes),
+            bytes_to_mib(out.ram_arena_bytes),
+            out.ram_trunk_expert_slots, out.ram_mtp_expert_slots, bytes_to_mib(ram_avail),
+            out.lm_head_on_gpu ? "GPU" : "CPU",
+            out.mtp_dense_on_gpu ? "GPU" : "OFF",
+            out.effective_ctx);
+    } else {
+        std::snprintf(
+            sum_buf, sizeof(sum_buf),
+            "VRAM free=%.1f/%.1f MiB (reserve=%.1f MiB): fixed=%.1f MiB, "
+            "hot_experts=%.1f MiB (%zu slots @ %.2f MiB), "
+            "RAM arena=%.1f MiB (%zu slots, avail=%.1f MiB), lm_head=%s, mtp=%s, ctx=%d",
+            bytes_to_mib(vram_free), bytes_to_mib(vram_total), bytes_to_mib(vram_reserve_bytes),
+            bytes_to_mib(out.vram_fixed_bytes), bytes_to_mib(out.vram_hot_expert_bytes),
+            vram_slots, bytes_to_mib(fp.trunk_expert_slot_bytes),
+            bytes_to_mib(out.ram_arena_bytes),
+            out.ram_trunk_expert_slots, bytes_to_mib(ram_avail),
+            out.lm_head_on_gpu ? "GPU" : "CPU",
+            out.mtp_dense_on_gpu ? "GPU" : "OFF",
+            out.effective_ctx);
+    }
     out.summary = sum_buf;
     if (!warnings.empty()) {
         out.summary += " [degraded: ";
@@ -316,7 +402,8 @@ Status plan_memory_budgets(const GGUFReader& r,
                            size_t req_ram_mb,
                            size_t req_vram_reserve_mb,
                            bool allow_mtp,
-                           MemoryPlan& out) {
+                           MemoryPlan& out,
+                           bool force_lm_head_cpu) {
     size_t vram_free = 0;
     size_t vram_total = 0;
     const cudaError_t cerr = cudaMemGetInfo(&vram_free, &vram_total);
@@ -336,7 +423,7 @@ Status plan_memory_budgets(const GGUFReader& r,
         vram_total, vram_free,
         static_cast<size_t>(ms.ullTotalPhys),
         static_cast<size_t>(ms.ullAvailPhys),
-        req_ctx, req_ram_mb, req_vram_reserve_mb, allow_mtp, out);
+        req_ctx, req_ram_mb, req_vram_reserve_mb, allow_mtp, out, force_lm_head_cpu);
 }
 
 } // namespace q4

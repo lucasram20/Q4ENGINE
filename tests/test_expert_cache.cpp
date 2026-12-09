@@ -204,7 +204,17 @@ bool write_sparse_gguf(const std::filesystem::path& path,
     return true;
 }
 
-void build_budget_test_gguf_40l(const std::filesystem::path& path) {
+bool has_gpu_device() {
+    int dev_cnt = 0;
+    const cudaError_t err = cudaGetDeviceCount(&dev_cnt);
+    if (err != cudaSuccess) {
+        (void)cudaGetLastError();
+        return false;
+    }
+    return dev_cnt > 0;
+}
+
+void build_budget_test_gguf_40l(const std::filesystem::path& path, bool heterogeneous_mtp = false) {
     const uint32_t n_layers = 40;
     const uint32_t nextn = 1;
     const uint32_t block_count = n_layers + nextn;
@@ -261,9 +271,16 @@ void build_budget_test_gguf_40l(const std::filesystem::path& path) {
         specs.push_back({p + "hc_ffn_down_inject.weight", {hc * dim, hc_lr + hc}, q4::GGMLType::Q8_0});
         specs.push_back({p + "hc_ffn_up.weight", {hc_lr, hc * dim}, q4::GGMLType::Q8_0});
         specs.push_back({p + "ffn_gate_inp.weight", {dim, n_exp}, q4::GGMLType::F32});
-        specs.push_back({p + "ffn_gate_exps.weight", {dim, ff_exp, n_exp}, q4::GGMLType::IQ4_XS});
-        specs.push_back({p + "ffn_up_exps.weight", {dim, ff_exp, n_exp}, q4::GGMLType::IQ4_XS});
-        specs.push_back({p + "ffn_down_exps.weight", {ff_exp, dim, n_exp}, q4::GGMLType::Q4_K});
+        const auto exp_gate_type = (heterogeneous_mtp && l == n_layers)
+                                       ? q4::GGMLType::Q8_0
+                                       : (heterogeneous_mtp ? q4::GGMLType::IQ3_S : q4::GGMLType::IQ4_XS);
+        const auto exp_up_type = exp_gate_type;
+        const auto exp_down_type = (heterogeneous_mtp && l == n_layers)
+                                       ? q4::GGMLType::Q8_0
+                                       : q4::GGMLType::Q4_K;
+        specs.push_back({p + "ffn_gate_exps.weight", {dim, ff_exp, n_exp}, exp_gate_type});
+        specs.push_back({p + "ffn_up_exps.weight", {dim, ff_exp, n_exp}, exp_up_type});
+        specs.push_back({p + "ffn_down_exps.weight", {ff_exp, dim, n_exp}, exp_down_type});
         specs.push_back({p + "ffn_gate_inp_shexp.weight", {dim}, q4::GGMLType::F32});
         specs.push_back({p + "ffn_gate_shexp.weight", {dim, ff_shexp}, q4::GGMLType::Q8_0});
         specs.push_back({p + "ffn_up_shexp.weight", {dim, ff_shexp}, q4::GGMLType::Q8_0});
@@ -703,17 +720,19 @@ Q4_TEST(vram_budget_live_ad_iq3_s_if_present) {
     q4::Qwen4Config cfg;
     Q4_EXPECT_TRUE(q4::parse_qwen4_config(r, cfg).is_ok());
 
-    q4::MemoryPlan live_plan;
-    auto st = q4::plan_memory_budgets(r, cfg, 16384, 0, 256, true, live_plan);
-    Q4_EXPECT_TRUE(st.is_ok());
-    Q4_EXPECT_TRUE(live_plan.vram_total_bytes > 0u);
-    Q4_EXPECT_TRUE(live_plan.ram_total_bytes > 0u);
-    Q4_EXPECT_TRUE(live_plan.vram_fixed_bytes + live_plan.vram_hot_expert_bytes <=
-                   live_plan.vram_free_bytes - 256ULL * kMiB);
-    Q4_EXPECT_TRUE(live_plan.ram_arena_bytes <= live_plan.ram_avail_bytes - 2048ULL * kMiB);
-    Q4_EXPECT_TRUE(live_plan.effective_ctx >= 512);
-    Q4_EXPECT_TRUE(!live_plan.summary.empty());
-    std::printf("  [live plan] %s\n", live_plan.summary.c_str());
+    if (has_gpu_device()) {
+        q4::MemoryPlan live_plan;
+        auto st = q4::plan_memory_budgets(r, cfg, 16384, 0, 256, true, live_plan);
+        Q4_EXPECT_TRUE(st.is_ok());
+        Q4_EXPECT_TRUE(live_plan.vram_total_bytes > 0u);
+        Q4_EXPECT_TRUE(live_plan.ram_total_bytes > 0u);
+        Q4_EXPECT_TRUE(live_plan.vram_fixed_bytes + live_plan.vram_hot_expert_bytes <=
+                       live_plan.vram_free_bytes - 256ULL * kMiB);
+        Q4_EXPECT_TRUE(live_plan.ram_arena_bytes <= live_plan.ram_avail_bytes - 2048ULL * kMiB);
+        Q4_EXPECT_TRUE(live_plan.effective_ctx >= 512);
+        Q4_EXPECT_TRUE(!live_plan.summary.empty());
+        std::printf("  [live plan] %s\n", live_plan.summary.c_str());
+    }
 
     // Deterministic probes on the real AD-IQ3_S header across 4.0 / 3.0 / 2.6 GiB
     q4::MemoryPlan a40, a30, a26;
@@ -751,16 +770,18 @@ Q4_TEST(expert_cache_byte_integrity_and_promotions) {
     q4::NvmeStore store;
     Q4_EXPECT_TRUE(store.open(tmp.path.wstring(), true).is_ok());
 
+    const bool has_gpu = has_gpu_device();
+
     // Measure slot bytes first with 16-slot budget, or compute >= largest layer
     const size_t raw_max_slot =
         layout.gate_bytes[1] + 256 + layout.up_bytes[1] + 256 + layout.down_bytes[1] + 4096;
     const size_t ram_cap = 8 * raw_max_slot;
-    const size_t vram_cap = 4 * raw_max_slot;
+    const size_t vram_cap = has_gpu ? (4 * raw_max_slot) : 0ULL;
 
     q4::ExpertCache cache;
     Q4_EXPECT_TRUE(cache.init(r, cfg, &store, vram_cap, ram_cap).is_ok());
     Q4_EXPECT_EQ(cache.ram_slot_count(), 8u);
-    Q4_EXPECT_EQ(cache.vram_slot_count(), 4u);
+    Q4_EXPECT_EQ(cache.vram_slot_count(), has_gpu ? 4u : 0u);
     Q4_EXPECT_TRUE(cache.ram_arena_bytes() <= ram_cap);
     Q4_EXPECT_TRUE(cache.vram_cache_bytes() <= vram_cap);
     Q4_EXPECT_EQ(cache.ram_arena_bytes(), cache.ram_slot_count() * cache.max_expert_bytes());
@@ -803,16 +824,18 @@ Q4_TEST(expert_cache_byte_integrity_and_promotions) {
     }
     cache.release_ram_batch(1, batch1, 2);
 
-    // Promote hottest experts into Tier-1 VRAM and verify GPU bytes match file bytes
-    CudaStreamGuard sg;
-    Q4_EXPECT_EQ(cudaStreamCreateWithFlags(&sg.stream, cudaStreamNonBlocking), cudaSuccess);
-    cache.maybe_promote_to_vram(sg.stream, 4);
-    Q4_EXPECT_EQ(cudaStreamSynchronize(sg.stream), cudaSuccess);
+    if (has_gpu) {
+        // Promote hottest experts into Tier-1 VRAM and verify GPU bytes match file bytes
+        CudaStreamGuard sg;
+        Q4_EXPECT_EQ(cudaStreamCreateWithFlags(&sg.stream, cudaStreamNonBlocking), cudaSuccess);
+        cache.maybe_promote_to_vram(sg.stream, 4);
+        Q4_EXPECT_EQ(cudaStreamSynchronize(sg.stream), cudaSuccess);
 
-    for (uint16_t eid : batch0) {
-        q4::ExpertView v;
-        Q4_EXPECT_TRUE(cache.get_vram_expert(0, eid, v));
-        Q4_EXPECT_TRUE(verify_expert_vram_bytes(v, 0, eid, layout));
+        for (uint16_t eid : batch0) {
+            q4::ExpertView v;
+            Q4_EXPECT_TRUE(cache.get_vram_expert(0, eid, v));
+            Q4_EXPECT_TRUE(verify_expert_vram_bytes(v, 0, eid, layout));
+        }
     }
 }
 
@@ -882,11 +905,12 @@ Q4_TEST(expert_cache_lfu_beats_cold_eviction_and_vram_replace) {
     q4::NvmeStore store;
     Q4_EXPECT_TRUE(store.open(tmp.path.wstring(), true).is_ok());
 
+    const bool has_gpu = has_gpu_device();
     const size_t raw_max_slot =
         layout.gate_bytes[1] + 256 + layout.up_bytes[1] + 256 + layout.down_bytes[1] + 4096;
 
     q4::ExpertCache cache;
-    Q4_EXPECT_TRUE(cache.init(r, cfg, &store, 4 * raw_max_slot, 8 * raw_max_slot).is_ok());
+    Q4_EXPECT_TRUE(cache.init(r, cfg, &store, has_gpu ? (4 * raw_max_slot) : 0ULL, 8 * raw_max_slot).is_ok());
 
     // Warm up {0, 1} to high frequency (10 hits each)
     const uint16_t hot[2] = {0, 1};
@@ -910,50 +934,52 @@ Q4_TEST(expert_cache_lfu_beats_cold_eviction_and_vram_replace) {
     Q4_EXPECT_EQ(prof.tier_hits(3), 0ULL);
     cache.release_ram_batch(0, hot, 2);
 
-    // Fill Tier-1 VRAM (4 slots): warm {2, 3} with 3 hits and promote {0, 1, 2, 3}
-    const uint16_t warm23[2] = {2, 3};
-    q4::ExpertView wv[2];
-    for (int iter = 0; iter < 3; ++iter) {
-        Q4_EXPECT_TRUE(cache.fetch_ram_batch(0, warm23, 2, wv).is_ok());
-        cache.release_ram_batch(0, warm23, 2);
-    }
+    if (has_gpu) {
+        // Fill Tier-1 VRAM (4 slots): warm {2, 3} with 3 hits and promote {0, 1, 2, 3}
+        const uint16_t warm23[2] = {2, 3};
+        q4::ExpertView wv[2];
+        for (int iter = 0; iter < 3; ++iter) {
+            Q4_EXPECT_TRUE(cache.fetch_ram_batch(0, warm23, 2, wv).is_ok());
+            cache.release_ram_batch(0, warm23, 2);
+        }
 
-    CudaStreamGuard sg;
-    Q4_EXPECT_EQ(cudaStreamCreateWithFlags(&sg.stream, cudaStreamNonBlocking), cudaSuccess);
-    cache.maybe_promote_to_vram(sg.stream, 4);
-    Q4_EXPECT_EQ(cudaStreamSynchronize(sg.stream), cudaSuccess);
+        CudaStreamGuard sg;
+        Q4_EXPECT_EQ(cudaStreamCreateWithFlags(&sg.stream, cudaStreamNonBlocking), cudaSuccess);
+        cache.maybe_promote_to_vram(sg.stream, 4);
+        Q4_EXPECT_EQ(cudaStreamSynchronize(sg.stream), cudaSuccess);
 
-    q4::ExpertView vv;
-    for (uint16_t e = 0; e < 4; ++e) {
-        Q4_EXPECT_TRUE(cache.get_vram_expert(0, e, vv));
-    }
-    // Bump {0, 1} in VRAM so they remain far hotter than {2, 3}
-    for (int iter = 0; iter < 15; ++iter) {
+        q4::ExpertView vv;
+        for (uint16_t e = 0; e < 4; ++e) {
+            Q4_EXPECT_TRUE(cache.get_vram_expert(0, e, vv));
+        }
+        // Bump {0, 1} in VRAM so they remain far hotter than {2, 3}
+        for (int iter = 0; iter < 15; ++iter) {
+            Q4_EXPECT_TRUE(cache.get_vram_expert(0, 0, vv));
+            Q4_EXPECT_TRUE(cache.get_vram_expert(0, 1, vv));
+        }
+
+        // Now heat {4, 5} in Tier-2 RAM to 20 hits (hotter than {2, 3} which have ~4 hits)
+        const uint16_t rising[2] = {4, 5};
+        q4::ExpertView rv[2];
+        for (int iter = 0; iter < 20; ++iter) {
+            Q4_EXPECT_TRUE(cache.fetch_ram_batch(0, rising, 2, rv).is_ok());
+            cache.release_ram_batch(0, rising, 2);
+        }
+
+        cache.maybe_promote_to_vram(sg.stream, 2);
+        Q4_EXPECT_EQ(cudaStreamSynchronize(sg.stream), cudaSuccess);
+
         Q4_EXPECT_TRUE(cache.get_vram_expert(0, 0, vv));
+        Q4_EXPECT_TRUE(verify_expert_vram_bytes(vv, 0, 0, layout));
         Q4_EXPECT_TRUE(cache.get_vram_expert(0, 1, vv));
+        Q4_EXPECT_TRUE(verify_expert_vram_bytes(vv, 0, 1, layout));
+        Q4_EXPECT_TRUE(cache.get_vram_expert(0, 4, vv));
+        Q4_EXPECT_TRUE(verify_expert_vram_bytes(vv, 0, 4, layout));
+        Q4_EXPECT_TRUE(cache.get_vram_expert(0, 5, vv));
+        Q4_EXPECT_TRUE(verify_expert_vram_bytes(vv, 0, 5, layout));
+        Q4_EXPECT_TRUE(!cache.get_vram_expert(0, 2, vv));
+        Q4_EXPECT_TRUE(!cache.get_vram_expert(0, 3, vv));
     }
-
-    // Now heat {4, 5} in Tier-2 RAM to 20 hits (hotter than {2, 3} which have ~4 hits)
-    const uint16_t rising[2] = {4, 5};
-    q4::ExpertView rv[2];
-    for (int iter = 0; iter < 20; ++iter) {
-        Q4_EXPECT_TRUE(cache.fetch_ram_batch(0, rising, 2, rv).is_ok());
-        cache.release_ram_batch(0, rising, 2);
-    }
-
-    cache.maybe_promote_to_vram(sg.stream, 2);
-    Q4_EXPECT_EQ(cudaStreamSynchronize(sg.stream), cudaSuccess);
-
-    Q4_EXPECT_TRUE(cache.get_vram_expert(0, 0, vv));
-    Q4_EXPECT_TRUE(verify_expert_vram_bytes(vv, 0, 0, layout));
-    Q4_EXPECT_TRUE(cache.get_vram_expert(0, 1, vv));
-    Q4_EXPECT_TRUE(verify_expert_vram_bytes(vv, 0, 1, layout));
-    Q4_EXPECT_TRUE(cache.get_vram_expert(0, 4, vv));
-    Q4_EXPECT_TRUE(verify_expert_vram_bytes(vv, 0, 4, layout));
-    Q4_EXPECT_TRUE(cache.get_vram_expert(0, 5, vv));
-    Q4_EXPECT_TRUE(verify_expert_vram_bytes(vv, 0, 5, layout));
-    Q4_EXPECT_TRUE(!cache.get_vram_expert(0, 2, vv));
-    Q4_EXPECT_TRUE(!cache.get_vram_expert(0, 3, vv));
 }
 
 Q4_TEST(expert_cache_concurrent_threads_zero_races) {
@@ -967,15 +993,18 @@ Q4_TEST(expert_cache_concurrent_threads_zero_races) {
     q4::NvmeStore store;
     Q4_EXPECT_TRUE(store.open(tmp.path.wstring(), true).is_ok());
 
+    const bool has_gpu = has_gpu_device();
     const size_t raw_max_slot =
         layout.gate_bytes[1] + 256 + layout.up_bytes[1] + 256 + layout.down_bytes[1] + 4096;
 
     // 16 RAM slots so 4 threads * 2 pins = 8 concurrent pins never exhausts slots
     q4::ExpertCache cache;
-    Q4_EXPECT_TRUE(cache.init(r, cfg, &store, 4 * raw_max_slot, 16 * raw_max_slot).is_ok());
+    Q4_EXPECT_TRUE(cache.init(r, cfg, &store, has_gpu ? (4 * raw_max_slot) : 0ULL, 16 * raw_max_slot).is_ok());
 
     CudaStreamGuard sg;
-    Q4_EXPECT_EQ(cudaStreamCreateWithFlags(&sg.stream, cudaStreamNonBlocking), cudaSuccess);
+    if (has_gpu) {
+        Q4_EXPECT_EQ(cudaStreamCreateWithFlags(&sg.stream, cudaStreamNonBlocking), cudaSuccess);
+    }
 
     std::atomic<int> errors{0};
     std::vector<std::thread> threads;
@@ -1002,16 +1031,20 @@ Q4_TEST(expert_cache_concurrent_threads_zero_races) {
         });
     }
 
-    for (int i = 0; i < 10; ++i) {
-        cache.maybe_promote_to_vram(sg.stream, 2);
-        q4::ExpertView v;
-        cache.get_vram_expert(0, static_cast<uint16_t>(i % 16), v);
+    if (has_gpu) {
+        for (int i = 0; i < 10; ++i) {
+            cache.maybe_promote_to_vram(sg.stream, 2);
+            q4::ExpertView v;
+            cache.get_vram_expert(0, static_cast<uint16_t>(i % 16), v);
+        }
     }
 
     for (auto& th : threads) {
         th.join();
     }
-    Q4_EXPECT_EQ(cudaStreamSynchronize(sg.stream), cudaSuccess);
+    if (has_gpu) {
+        Q4_EXPECT_EQ(cudaStreamSynchronize(sg.stream), cudaSuccess);
+    }
     Q4_EXPECT_EQ(errors.load(), 0);
 }
 
@@ -1072,10 +1105,19 @@ Q4_TEST(expert_cache_live_ad_iq3_s_blk0_and_blk40_if_present) {
     q4::NvmeStore store;
     Q4_EXPECT_TRUE(store.open(model_path, true).is_ok());
 
+    const bool has_gpu = has_gpu_device();
     q4::ExpertCache cache;
-    Q4_EXPECT_TRUE(cache.init(r, cfg, &store, 8ULL * kMiB, 16ULL * kMiB).is_ok());
-    Q4_EXPECT_EQ(cache.vram_slot_count(), 8ULL * kMiB / cache.max_expert_bytes());
-    Q4_EXPECT_EQ(cache.ram_slot_count(), 16ULL * kMiB / cache.max_expert_bytes());
+    Q4_EXPECT_TRUE(cache.init(r, cfg, &store, has_gpu ? (8ULL * kMiB) : 0ULL, 16ULL * kMiB).is_ok());
+    Q4_EXPECT_TRUE(cache.trunk_slot_bytes() > 0u);
+    Q4_EXPECT_TRUE(cache.mtp_slot_bytes() > cache.trunk_slot_bytes());
+    Q4_EXPECT_EQ(cache.max_expert_bytes(), cache.mtp_slot_bytes());
+    if (has_gpu) {
+        Q4_EXPECT_EQ(cache.vram_slot_count(), 8ULL * kMiB / cache.trunk_slot_bytes());
+        Q4_EXPECT_TRUE(cache.vram_slot_count() >= 2u * (8ULL * kMiB / cache.mtp_slot_bytes()));
+    }
+    Q4_EXPECT_EQ(cache.trunk_ram_slot_count() + cache.mtp_ram_slot_count(), cache.ram_slot_count());
+    Q4_EXPECT_TRUE(cache.trunk_ram_slot_count() > 0u);
+    Q4_EXPECT_TRUE(cache.mtp_ram_slot_count() > 0u);
     Q4_EXPECT_TRUE(cache.ram_arena_bytes() <= 16ULL * kMiB);
     Q4_EXPECT_TRUE(cache.vram_cache_bytes() <= 8ULL * kMiB);
 
@@ -1133,16 +1175,571 @@ Q4_TEST(expert_cache_live_ad_iq3_s_blk0_and_blk40_if_present) {
     check_live_expert(40, eid40, v40, false);
     cache.release_ram_batch(40, &eid40, 1);
 
-    CudaStreamGuard sg;
-    Q4_EXPECT_EQ(cudaStreamCreateWithFlags(&sg.stream, cudaStreamNonBlocking), cudaSuccess);
-    cache.maybe_promote_to_vram(sg.stream, 2);
-    Q4_EXPECT_EQ(cudaStreamSynchronize(sg.stream), cudaSuccess);
+    if (has_gpu) {
+        CudaStreamGuard sg;
+        Q4_EXPECT_EQ(cudaStreamCreateWithFlags(&sg.stream, cudaStreamNonBlocking), cudaSuccess);
+        cache.maybe_promote_to_vram(sg.stream, 2);
+        Q4_EXPECT_EQ(cudaStreamSynchronize(sg.stream), cudaSuccess);
 
-    q4::ExpertView vg0, vg40;
-    Q4_EXPECT_TRUE(cache.get_vram_expert(0, eid0, vg0));
-    check_live_expert(0, eid0, vg0, true);
-    Q4_EXPECT_TRUE(cache.get_vram_expert(40, eid40, vg40));
-    check_live_expert(40, eid40, vg40, true);
+        // Tier-1 VRAM holds ONLY trunk experts (blk.0..39), never blk.40 MTP.
+        q4::ExpertView vg0, vg40;
+        Q4_EXPECT_TRUE(cache.get_vram_expert(0, eid0, vg0));
+        check_live_expert(0, eid0, vg0, true);
+        Q4_EXPECT_TRUE(!cache.get_vram_expert(40, eid40, vg40));
+    }
+}
+
+Q4_TEST(vram_budget_split_slots_and_force_lm_head_cpu) {
+    TempFileGuard tmp(L"q4_v11_budget_split_40l.gguf");
+    build_budget_test_gguf_40l(tmp.path, /*heterogeneous_mtp=*/true);
+
+    q4::GGUFReader r;
+    Q4_EXPECT_TRUE(r.open(tmp.path.wstring()).is_ok());
+    q4::Qwen4Config cfg;
+    Q4_EXPECT_TRUE(q4::parse_qwen4_config(r, cfg).is_ok());
+
+    const size_t ram_total = 16ULL * kGiB;
+    const size_t ram_avail = 4820ULL * kMiB;
+
+    q4::MemoryPlan p_gpu;
+    Q4_EXPECT_TRUE(q4::plan_memory_budgets_for_probe(
+        r, cfg, 4ULL * kGiB, 4ULL * kGiB, ram_total, ram_avail,
+        16384, 0, 256, true, p_gpu, /*force_lm_head_cpu=*/false).is_ok());
+    Q4_EXPECT_TRUE(p_gpu.lm_head_on_gpu);
+    Q4_EXPECT_TRUE(p_gpu.mtp_dense_on_gpu);
+    Q4_EXPECT_TRUE(p_gpu.trunk_expert_slot_bytes > 0u);
+    Q4_EXPECT_TRUE(p_gpu.mtp_expert_slot_bytes > 2u * p_gpu.trunk_expert_slot_bytes);
+    Q4_EXPECT_EQ(p_gpu.vram_hot_expert_slots,
+                 p_gpu.vram_hot_expert_bytes / p_gpu.trunk_expert_slot_bytes);
+    const size_t unsplit_vram_slots = p_gpu.vram_hot_expert_bytes / p_gpu.mtp_expert_slot_bytes;
+    Q4_EXPECT_TRUE(p_gpu.vram_hot_expert_slots >= 2u * unsplit_vram_slots);
+    const size_t unsplit_ram_slots = p_gpu.ram_arena_bytes / p_gpu.mtp_expert_slot_bytes;
+    Q4_EXPECT_TRUE(p_gpu.ram_trunk_expert_slots >= (unsplit_ram_slots * 19u) / 10u);
+
+    q4::MemoryPlan p_cpu;
+    Q4_EXPECT_TRUE(q4::plan_memory_budgets_for_probe(
+        r, cfg, 4ULL * kGiB, 4ULL * kGiB, ram_total, ram_avail,
+        16384, 0, 256, true, p_cpu, /*force_lm_head_cpu=*/true).is_ok());
+    Q4_EXPECT_TRUE(!p_cpu.lm_head_on_gpu);
+    Q4_EXPECT_TRUE(p_cpu.mtp_dense_on_gpu);
+    Q4_EXPECT_TRUE(p_cpu.vram_hot_expert_bytes >= p_gpu.vram_hot_expert_bytes + 450ULL * kMiB);
+    Q4_EXPECT_TRUE(p_cpu.vram_hot_expert_slots >= p_gpu.vram_hot_expert_slots + 300u);
+
+    const std::wstring model_path = L"G:\\Qwen4-35B\\models\\Qwen4-35B-A3B-Uncensored-AD-IQ3_S.gguf";
+    if (std::filesystem::exists(model_path)) {
+        q4::GGUFReader rl;
+        Q4_EXPECT_TRUE(rl.open(model_path).is_ok());
+        q4::Qwen4Config cfgl;
+        Q4_EXPECT_TRUE(q4::parse_qwen4_config(rl, cfgl).is_ok());
+
+        q4::MemoryPlan l_gpu, l_cpu;
+        const size_t probe_vram_free = 3295ULL * kMiB;
+        const size_t probe_ram_avail = 4821ULL * kMiB;
+        Q4_EXPECT_TRUE(q4::plan_memory_budgets_for_probe(
+            rl, cfgl, 4096ULL * kMiB, probe_vram_free, 16ULL * kGiB, probe_ram_avail,
+            16384, 0, 256, true, l_gpu, false).is_ok());
+        Q4_EXPECT_TRUE(q4::plan_memory_budgets_for_probe(
+            rl, cfgl, 4096ULL * kMiB, probe_vram_free, 16ULL * kGiB, probe_ram_avail,
+            16384, 0, 256, true, l_cpu, true).is_ok());
+
+        Q4_EXPECT_TRUE(l_gpu.lm_head_on_gpu);
+        Q4_EXPECT_TRUE(!l_cpu.lm_head_on_gpu);
+        Q4_EXPECT_TRUE(l_gpu.mtp_expert_slot_bytes * 100ULL >= 195ULL * l_gpu.trunk_expert_slot_bytes);
+        const size_t unsplit_live_vram = l_gpu.vram_hot_expert_bytes / l_gpu.mtp_expert_slot_bytes;
+        Q4_EXPECT_TRUE(l_gpu.vram_hot_expert_slots >= (unsplit_live_vram * 19u) / 10u);
+        Q4_EXPECT_TRUE(l_gpu.ram_trunk_expert_slots >= 1600u);
+        Q4_EXPECT_TRUE(l_cpu.vram_hot_expert_bytes >= l_gpu.vram_hot_expert_bytes + 450ULL * kMiB);
+        Q4_EXPECT_TRUE(l_cpu.vram_hot_expert_slots >= l_gpu.vram_hot_expert_slots + 300u);
+
+        std::printf("  [live slot bytes] trunk=%zu B (%.2f MiB), mtp=%zu B (%.2f MiB)\n",
+                    l_gpu.trunk_expert_slot_bytes,
+                    static_cast<double>(l_gpu.trunk_expert_slot_bytes) / static_cast<double>(kMiB),
+                    l_gpu.mtp_expert_slot_bytes,
+                    static_cast<double>(l_gpu.mtp_expert_slot_bytes) / static_cast<double>(kMiB));
+        std::printf("  [live split gpu-lm] %s\n", l_gpu.summary.c_str());
+        std::printf("  [live split cpu-lm] %s\n", l_cpu.summary.c_str());
+    }
+}
+
+Q4_TEST(expert_cache_mmap_byte_exact_non_ple_prefetch_and_vram_promote) {
+    TempFileGuard tmp(L"q4_v11_mmap_2x16.gguf");
+    const Synthetic2x16Layout layout = build_synthetic_2x16_gguf(tmp.path);
+
+    q4::GGUFReader r;
+    Q4_EXPECT_TRUE(r.open(tmp.path.wstring()).is_ok());
+    q4::Qwen4Config cfg;
+    Q4_EXPECT_TRUE(q4::parse_qwen4_config(r, cfg).is_ok());
+    q4::NvmeStore store;
+    Q4_EXPECT_TRUE(store.open(tmp.path.wstring(), true).is_ok());
+
+    const q4::TensorDesc* ple_t = r.find_tensor("per_layer_token_embd.weight");
+    Q4_EXPECT_TRUE(ple_t != nullptr);
+    const uint64_t ple_end = ple_t->file_offset + ple_t->n_bytes;
+
+    const bool has_gpu = has_gpu_device();
+    const size_t raw_max_slot =
+        layout.gate_bytes[1] + 256 + layout.up_bytes[1] + 256 + layout.down_bytes[1] + 4096;
+
+    q4::ExpertCache direct_cache;
+    Q4_EXPECT_TRUE(direct_cache.init(r, cfg, &store, 0, 8 * raw_max_slot, false).is_ok());
+    Q4_EXPECT_EQ(direct_cache.io_mode(), q4::ExpertIoMode::Direct);
+
+    q4::ExpertCache mmap_cache;
+    Q4_EXPECT_TRUE(mmap_cache.init(
+        r, cfg, &store, has_gpu ? (4 * raw_max_slot) : 0ULL, 0ULL, true, tmp.path.wstring()).is_ok());
+    Q4_EXPECT_EQ(mmap_cache.io_mode(), q4::ExpertIoMode::Mmap);
+    Q4_EXPECT_TRUE(mmap_cache.is_mmap_mode());
+    Q4_EXPECT_EQ(mmap_cache.ram_arena_bytes(), 0ULL);
+    Q4_EXPECT_TRUE(mmap_cache.ram_slot_count() == 32u);
+    Q4_EXPECT_TRUE(mmap_cache.mmap_file_start() >= ple_end);
+    Q4_EXPECT_TRUE(mmap_cache.mmap_file_end() > mmap_cache.mmap_file_start());
+
+    const uint16_t batch0[4] = {0, 3, 7, 15};
+    mmap_cache.prefetch_experts(0, batch0, 4);
+    const uint16_t skip_batch[2] = {0xFFFFu, 2};
+    mmap_cache.prefetch_experts(1, skip_batch, 2);
+
+    q4::Profiler prof_dir, prof_mmap;
+    q4::ExpertView dv[4], mv[4];
+    Q4_EXPECT_TRUE(direct_cache.fetch_ram_batch(0, batch0, 4, dv, &prof_dir).is_ok());
+    Q4_EXPECT_TRUE(mmap_cache.fetch_ram_batch(0, batch0, 4, mv, &prof_mmap).is_ok());
+    Q4_EXPECT_EQ(prof_mmap.tier_hits(2), 4ULL);
+    Q4_EXPECT_EQ(prof_mmap.tier_hits(3), 0ULL);
+    for (int i = 0; i < 4; ++i) {
+        Q4_EXPECT_EQ(mv[i].tier, 2);
+        Q4_EXPECT_TRUE(verify_expert_host_bytes(mv[i], 0, batch0[i], layout));
+        Q4_EXPECT_EQ(std::memcmp(mv[i].gate, dv[i].gate, layout.gate_bytes[0]), 0);
+        Q4_EXPECT_EQ(std::memcmp(mv[i].up, dv[i].up, layout.up_bytes[0]), 0);
+        Q4_EXPECT_EQ(std::memcmp(mv[i].down, dv[i].down, layout.down_bytes[0]), 0);
+    }
+    direct_cache.release_ram_batch(0, batch0, 4);
+    mmap_cache.release_ram_batch(0, batch0, 4);
+
+    if (has_gpu) {
+        CudaStreamGuard sg;
+        Q4_EXPECT_EQ(cudaStreamCreateWithFlags(&sg.stream, cudaStreamNonBlocking), cudaSuccess);
+        mmap_cache.maybe_promote_to_vram(sg.stream, 4, /*eager_fill=*/true);
+        Q4_EXPECT_EQ(cudaStreamSynchronize(sg.stream), cudaSuccess);
+        Q4_EXPECT_EQ(mmap_cache.vram_resident_count(), 4u);
+        for (uint16_t eid : batch0) {
+            q4::ExpertView vg;
+            Q4_EXPECT_TRUE(mmap_cache.get_vram_expert(0, eid, vg));
+            Q4_EXPECT_TRUE(verify_expert_vram_bytes(vg, 0, eid, layout));
+        }
+    }
+
+    // Negative guardrail test: if per_layer_token_embd.weight is placed inside the 64 KiB
+    // mmap window before blk.0 experts, mmap init MUST refuse to map PLE.
+    {
+        TempFileGuard overlap_tmp(L"q4_v11_overlap_ple.gguf");
+        {
+            const uint64_t dim = 256, hc = 4, hc_lr = 32, n_head = 4, n_kv = 2, head_dim = 64;
+            const uint64_t n_exp = 16, ff_exp = 256, ff_shexp = 256, vocab = 64;
+            std::vector<TensorSpec> specs = {
+                {"token_embd.weight", {dim, vocab}, q4::GGMLType::Q8_0},
+                {"output.weight", {dim, vocab}, q4::GGMLType::Q8_0},
+                {"output_hc_norm.weight", {hc * dim}, q4::GGMLType::F32},
+                {"output_hc_down.weight", {hc * dim, hc_lr}, q4::GGMLType::Q8_0},
+                {"output_hc_up.weight", {hc_lr, hc * dim}, q4::GGMLType::Q8_0},
+            };
+            for (uint32_t l = 0; l < 2; ++l) {
+                const std::string p = "blk." + std::to_string(l) + ".";
+                if (l == 1) {
+                    specs.push_back({"per_layer_token_embd.weight", {32, 32}, q4::GGMLType::Q4_0});
+                }
+                specs.push_back({p + "hc_attn_norm.weight", {hc * dim}, q4::GGMLType::F32});
+                specs.push_back({p + "hc_attn_down_inject.weight", {hc * dim, hc_lr + hc}, q4::GGMLType::Q8_0});
+                specs.push_back({p + "hc_attn_up.weight", {hc_lr, hc * dim}, q4::GGMLType::Q8_0});
+                specs.push_back({p + "hc_ffn_norm.weight", {hc * dim}, q4::GGMLType::F32});
+                specs.push_back({p + "hc_ffn_down_inject.weight", {hc * dim, hc_lr + hc}, q4::GGMLType::Q8_0});
+                specs.push_back({p + "hc_ffn_up.weight", {hc_lr, hc * dim}, q4::GGMLType::Q8_0});
+                specs.push_back({p + "ffn_gate_inp.weight", {dim, n_exp}, q4::GGMLType::F32});
+                specs.push_back({p + "ffn_gate_exps.weight", {dim, ff_exp, n_exp}, q4::GGMLType::IQ3_S});
+                specs.push_back({p + "ffn_up_exps.weight", {dim, ff_exp, n_exp}, q4::GGMLType::IQ3_S});
+                specs.push_back({p + "ffn_down_exps.weight", {ff_exp, dim, n_exp}, q4::GGMLType::Q4_K});
+                specs.push_back({p + "ffn_gate_inp_shexp.weight", {dim}, q4::GGMLType::F32});
+                specs.push_back({p + "ffn_gate_shexp.weight", {dim, ff_shexp}, q4::GGMLType::Q8_0});
+                specs.push_back({p + "ffn_up_shexp.weight", {dim, ff_shexp}, q4::GGMLType::Q8_0});
+                specs.push_back({p + "ffn_down_shexp.weight", {ff_shexp, dim}, q4::GGMLType::Q8_0});
+                if (l == 0) {
+                    specs.push_back({p + "attn_qkv_gate.weight", {dim, 2 * 2 * 32 + 256}, q4::GGMLType::Q8_0});
+                    specs.push_back({p + "ssm_beta_alpha.weight", {dim, 8}, q4::GGMLType::Q8_0});
+                    specs.push_back({p + "ssm_conv1d.weight", {4, 2 * 2 * 32 + 128}, q4::GGMLType::F32});
+                    specs.push_back({p + "ssm_a", {4}, q4::GGMLType::F32});
+                    specs.push_back({p + "ssm_dt.bias", {4}, q4::GGMLType::F32});
+                    specs.push_back({p + "ssm_norm.weight", {32}, q4::GGMLType::F32});
+                    specs.push_back({p + "ssm_out.weight", {128, dim}, q4::GGMLType::Q8_0});
+                } else {
+                    specs.push_back({p + "attn_q.weight", {dim, 2 * n_head * head_dim}, q4::GGMLType::Q8_0});
+                    specs.push_back({p + "attn_k.weight", {dim, n_kv * head_dim}, q4::GGMLType::Q8_0});
+                    specs.push_back({p + "attn_v.weight", {dim, n_kv * head_dim}, q4::GGMLType::Q8_0});
+                    specs.push_back({p + "attn_output.weight", {n_head * head_dim, dim}, q4::GGMLType::Q8_0});
+                    specs.push_back({p + "attn_q_norm.weight", {head_dim}, q4::GGMLType::F32});
+                    specs.push_back({p + "attn_k_norm.weight", {head_dim}, q4::GGMLType::F32});
+                    specs.push_back({p + "indexer.q_proj.weight", {dim, 64}, q4::GGMLType::BF16});
+                    specs.push_back({p + "indexer.k_proj.weight", {dim, 32}, q4::GGMLType::BF16});
+                    specs.push_back({p + "indexer.q_norm.weight", {32}, q4::GGMLType::F32});
+                    specs.push_back({p + "indexer.k_norm.weight", {32}, q4::GGMLType::F32});
+                    specs.push_back({p + "ple_key.weight", {dim, hc * dim}, q4::GGMLType::Q8_0});
+                    specs.push_back({p + "ple_value.weight", {dim, dim}, q4::GGMLType::Q8_0});
+                    specs.push_back({p + "ple_conv1d.weight", {4, hc * dim}, q4::GGMLType::BF16});
+                    specs.push_back({p + "ple_norm_key.weight", {hc * dim}, q4::GGMLType::F32});
+                    specs.push_back({p + "ple_norm_query.weight", {hc * dim}, q4::GGMLType::F32});
+                    specs.push_back({p + "ple_norm_conv.weight", {hc * dim}, q4::GGMLType::F32});
+                }
+            }
+            std::vector<uint64_t> ple_off(16), ple_voc(16, 2);
+            for (size_t i = 0; i < 16; ++i) ple_off[i] = i * 2;
+            std::vector<std::string> tokens(vocab);
+            for (size_t i = 0; i < vocab; ++i) tokens[i] = "t" + std::to_string(i);
+
+            GgufBuilder ob;
+            ob.write_header(3, specs.size(), 40);
+            ob.write_kv_str("general.architecture", "qwen4exp");
+            ob.write_kv_u32("qwen4exp.block_count", 2);
+            ob.write_kv_u32("qwen4exp.context_length", 4096);
+            ob.write_kv_u32("qwen4exp.embedding_length", 256);
+            ob.write_kv_u32("qwen4exp.attention.head_count", 4);
+            ob.write_kv_u32("qwen4exp.attention.head_count_kv", 2);
+            ob.write_kv_f32("qwen4exp.rope.freq_base", 1e7f);
+            ob.write_kv_f32("qwen4exp.attention.layer_norm_rms_epsilon", 1e-6f);
+            ob.write_kv_u32("qwen4exp.expert_count", 16);
+            ob.write_kv_u32("qwen4exp.expert_used_count", 4);
+            ob.write_kv_u32("qwen4exp.attention.key_length", 64);
+            ob.write_kv_u32("qwen4exp.attention.value_length", 64);
+            ob.write_kv_u32("qwen4exp.expert_feed_forward_length", 256);
+            ob.write_kv_u32("qwen4exp.expert_shared_feed_forward_length", 256);
+            ob.write_kv_u32("qwen4exp.nextn_predict_layers", 0);
+            ob.write_kv_u32("qwen4exp.ssm.conv_kernel", 4);
+            ob.write_kv_u32("qwen4exp.ssm.state_size", 32);
+            ob.write_kv_u32("qwen4exp.ssm.group_count", 2);
+            ob.write_kv_u32("qwen4exp.ssm.time_step_rank", 4);
+            ob.write_kv_u32("qwen4exp.ssm.inner_size", 128);
+            ob.write_kv_bool_array("qwen4exp.attention.recurrent_layers", {true, false});
+            ob.write_kv_u32("qwen4exp.full_attention_interval", 4);
+            ob.write_kv_u32("qwen4exp.rope.dimension_count", 16);
+            ob.write_kv_u32("qwen4exp.hyper_connection.count", 4);
+            ob.write_kv_u32("qwen4exp.hyper_connection.low_rank", 32);
+            ob.write_kv_u32("qwen4exp.attention.indexer.head_count", 2);
+            ob.write_kv_u32("qwen4exp.attention.indexer.key_length", 32);
+            ob.write_kv_u32("qwen4exp.attention.indexer.top_k", 2048);
+            ob.write_kv_i32_array("qwen4exp.attention.compress_ratios", {0, 4});
+            ob.write_kv_i32_array("qwen4exp.ple.layers", {1});
+            ob.write_kv_u32("qwen4exp.ple.ngram_size", 3);
+            ob.write_kv_u32("qwen4exp.ple.heads_per_ngram", 8);
+            ob.write_kv_u32("qwen4exp.ple.conv_kernel", 4);
+            ob.write_kv_u32("qwen4exp.ple.eos_token_id", 2);
+            ob.write_kv_u32("qwen4exp.ple.image_token_id", 3);
+            ob.write_kv_u32("qwen4exp.embedding_length_per_layer_input", 32);
+            ob.write_kv_u64_array("qwen4exp.ple.layer_multipliers", {11ULL, 22ULL, 33ULL});
+            ob.write_kv_u64_array("qwen4exp.ple.head_offsets", ple_off);
+            ob.write_kv_u64_array("qwen4exp.ple.head_vocab_sizes", ple_voc);
+            ob.write_kv_str_array("tokenizer.ggml.tokens", tokens);
+
+            uint64_t cur_off = 0;
+            for (auto& s : specs) {
+                s.n_bytes = compute_tensor_bytes(s.type, s.dims);
+                ob.write_tensor_info(s.name, s.dims, static_cast<uint32_t>(s.type), cur_off);
+                cur_off += ((s.n_bytes + 31ULL) & ~31ULL);
+            }
+            ob.pad_to(32);
+            ob.bytes().resize(ob.bytes().size() + static_cast<size_t>(cur_off), 0);
+            std::ofstream f(overlap_tmp.path, std::ios::binary);
+            f.write(reinterpret_cast<const char*>(ob.bytes().data()),
+                    static_cast<std::streamsize>(ob.bytes().size()));
+            f.close();
+
+            q4::GGUFReader ro;
+            Q4_EXPECT_TRUE(ro.open(overlap_tmp.path.wstring()).is_ok());
+            q4::Qwen4Config cfgo;
+            Q4_EXPECT_TRUE(q4::parse_qwen4_config(ro, cfgo).is_ok());
+            q4::ExpertCache bad_mmap;
+            auto bad_st = bad_mmap.init(ro, cfgo, nullptr, 0, 0, true, overlap_tmp.path.wstring());
+            Q4_EXPECT_TRUE(!bad_st.is_ok());
+        }
+    }
+
+    // Live AD-IQ3_S.gguf mmap verification (strictly non-PLE, byte-exact, VRAM promotion)
+    const std::wstring model_path = L"G:\\Qwen4-35B\\models\\Qwen4-35B-A3B-Uncensored-AD-IQ3_S.gguf";
+    if (std::filesystem::exists(model_path)) {
+        q4::GGUFReader rl;
+        Q4_EXPECT_TRUE(rl.open(model_path).is_ok());
+        q4::Qwen4Config cfgl;
+        Q4_EXPECT_TRUE(q4::parse_qwen4_config(rl, cfgl).is_ok());
+        const q4::TensorDesc* live_ple = rl.find_tensor("per_layer_token_embd.weight");
+        Q4_EXPECT_TRUE(live_ple != nullptr);
+
+        q4::ExpertCache live_mmap;
+        Q4_EXPECT_TRUE(live_mmap.init(
+            rl, cfgl, nullptr, has_gpu ? (16ULL * kMiB) : 0ULL, 0ULL, true, model_path).is_ok());
+        Q4_EXPECT_TRUE(live_mmap.mmap_file_start() >= live_ple->file_offset + live_ple->n_bytes);
+
+        const uint16_t eids0[2] = {7, 19};
+        live_mmap.prefetch_experts(0, eids0, 2);
+        q4::ExpertView mv0[2];
+        q4::Profiler lprof;
+        Q4_EXPECT_TRUE(live_mmap.fetch_ram_batch(0, eids0, 2, mv0, &lprof).is_ok());
+        Q4_EXPECT_EQ(lprof.tier_hits(2), 2ULL);
+
+        std::ifstream ifs(model_path, std::ios::binary);
+        Q4_EXPECT_TRUE(static_cast<bool>(ifs));
+        const q4::TensorDesc* tg0 = rl.find_tensor("blk.0.ffn_gate_exps.weight");
+        const q4::TensorDesc* tu0 = rl.find_tensor("blk.0.ffn_up_exps.weight");
+        const q4::TensorDesc* td0 = rl.find_tensor("blk.0.ffn_down_exps.weight");
+        const size_t gb0 = static_cast<size_t>(tg0->n_bytes) / static_cast<size_t>(cfgl.n_expert);
+        const size_t ub0 = static_cast<size_t>(tu0->n_bytes) / static_cast<size_t>(cfgl.n_expert);
+        const size_t db0 = static_cast<size_t>(td0->n_bytes) / static_cast<size_t>(cfgl.n_expert);
+        std::vector<uint8_t> ref_g(gb0), ref_u(ub0), ref_d(db0);
+        ifs.seekg(static_cast<std::streamoff>(tg0->file_offset + static_cast<uint64_t>(eids0[0]) * gb0));
+        ifs.read(reinterpret_cast<char*>(ref_g.data()), static_cast<std::streamsize>(gb0));
+        ifs.seekg(static_cast<std::streamoff>(tu0->file_offset + static_cast<uint64_t>(eids0[0]) * ub0));
+        ifs.read(reinterpret_cast<char*>(ref_u.data()), static_cast<std::streamsize>(ub0));
+        ifs.seekg(static_cast<std::streamoff>(td0->file_offset + static_cast<uint64_t>(eids0[0]) * db0));
+        ifs.read(reinterpret_cast<char*>(ref_d.data()), static_cast<std::streamsize>(db0));
+        Q4_EXPECT_EQ(std::memcmp(mv0[0].gate, ref_g.data(), gb0), 0);
+        Q4_EXPECT_EQ(std::memcmp(mv0[0].up, ref_u.data(), ub0), 0);
+        Q4_EXPECT_EQ(std::memcmp(mv0[0].down, ref_d.data(), db0), 0);
+        live_mmap.release_ram_batch(0, eids0, 2);
+
+        const uint16_t eid40 = 3;
+        q4::ExpertView mv40;
+        Q4_EXPECT_TRUE(live_mmap.fetch_ram_batch(40, &eid40, 1, &mv40, &lprof).is_ok());
+        live_mmap.release_ram_batch(40, &eid40, 1);
+
+        if (has_gpu) {
+            CudaStreamGuard sg;
+            Q4_EXPECT_EQ(cudaStreamCreateWithFlags(&sg.stream, cudaStreamNonBlocking), cudaSuccess);
+            live_mmap.maybe_promote_to_vram(sg.stream, 16, /*eager_fill=*/true);
+            Q4_EXPECT_EQ(cudaStreamSynchronize(sg.stream), cudaSuccess);
+
+            q4::ExpertView vg0, vg40;
+            Q4_EXPECT_TRUE(live_mmap.get_vram_expert(0, eids0[0], vg0));
+            Q4_EXPECT_TRUE(!live_mmap.get_vram_expert(40, eid40, vg40));
+            std::vector<uint8_t> gpu_g(gb0), gpu_u(ub0), gpu_d(db0);
+            Q4_EXPECT_EQ(cudaMemcpy(gpu_g.data(), vg0.gate, gb0, cudaMemcpyDeviceToHost), cudaSuccess);
+            Q4_EXPECT_EQ(cudaMemcpy(gpu_u.data(), vg0.up, ub0, cudaMemcpyDeviceToHost), cudaSuccess);
+            Q4_EXPECT_EQ(cudaMemcpy(gpu_d.data(), vg0.down, db0, cudaMemcpyDeviceToHost), cudaSuccess);
+            Q4_EXPECT_EQ(std::memcmp(gpu_g.data(), ref_g.data(), gb0), 0);
+            Q4_EXPECT_EQ(std::memcmp(gpu_u.data(), ref_u.data(), ub0), 0);
+            Q4_EXPECT_EQ(std::memcmp(gpu_d.data(), ref_d.data(), db0), 0);
+        }
+    }
+}
+
+Q4_TEST(expert_cache_eager_vram_fill_and_sampled_eviction) {
+    TempFileGuard tmp(L"q4_v11_eager_sampled.gguf");
+    const Synthetic2x16Layout layout = build_synthetic_2x16_gguf(tmp.path);
+
+    q4::GGUFReader r;
+    Q4_EXPECT_TRUE(r.open(tmp.path.wstring()).is_ok());
+    q4::Qwen4Config cfg;
+    Q4_EXPECT_TRUE(q4::parse_qwen4_config(r, cfg).is_ok());
+    q4::NvmeStore store;
+    Q4_EXPECT_TRUE(store.open(tmp.path.wstring(), true).is_ok());
+
+    const size_t raw_max_slot =
+        layout.gate_bytes[1] + 256 + layout.up_bytes[1] + 256 + layout.down_bytes[1] + 4096;
+
+    // 1. Eager VRAM fill from mmap mode (up to 16 slots in a single call)
+    if (has_gpu_device()) {
+        q4::ExpertCache cache;
+        Q4_EXPECT_TRUE(cache.init(r, cfg, &store, 16 * raw_max_slot, 0, true, tmp.path.wstring()).is_ok());
+        Q4_EXPECT_EQ(cache.vram_slot_count(), 16u);
+        Q4_EXPECT_EQ(cache.vram_resident_count(), 0u);
+        Q4_EXPECT_TRUE(cache.has_empty_vram_slots());
+
+        uint16_t all16[16];
+        for (uint16_t i = 0; i < 16; ++i) all16[i] = i;
+        q4::ExpertView views16[16];
+        Q4_EXPECT_TRUE(cache.fetch_ram_batch(0, all16, 16, views16).is_ok());
+        cache.release_ram_batch(0, all16, 16);
+
+        CudaStreamGuard sg;
+        Q4_EXPECT_EQ(cudaStreamCreateWithFlags(&sg.stream, cudaStreamNonBlocking), cudaSuccess);
+        cache.maybe_promote_to_vram(sg.stream, 16, /*eager_fill=*/true);
+        Q4_EXPECT_EQ(cudaStreamSynchronize(sg.stream), cudaSuccess);
+
+        Q4_EXPECT_EQ(cache.vram_resident_count(), 16u);
+        Q4_EXPECT_TRUE(!cache.has_empty_vram_slots());
+        for (uint16_t eid = 0; eid < 16; ++eid) {
+            q4::ExpertView vg;
+            Q4_EXPECT_TRUE(cache.get_vram_expert(0, eid, vg));
+            Q4_EXPECT_TRUE(verify_expert_vram_bytes(vg, 0, eid, layout));
+        }
+    }
+
+    // 2. Direct mode with >128 RAM slots triggers bounded 64-slot clock-hand sampled eviction
+    // Build a 10-layer x 16-expert = 160-expert GGUF with 140 RAM slots (>128) and stream misses.
+    {
+        TempFileGuard big_tmp(L"q4_v11_sampled_140.gguf");
+        const uint32_t nl = 10;
+        const uint64_t dim = 256, hc = 4, hc_lr = 32, n_head = 4, n_kv = 2, head_dim = 64;
+        const uint64_t n_exp = 16, ff_exp = 256, ff_shexp = 256, vocab = 64;
+        std::vector<TensorSpec> specs = {
+            {"token_embd.weight", {dim, vocab}, q4::GGMLType::Q8_0},
+            {"output.weight", {dim, vocab}, q4::GGMLType::Q8_0},
+            {"output_hc_norm.weight", {hc * dim}, q4::GGMLType::F32},
+            {"output_hc_down.weight", {hc * dim, hc_lr}, q4::GGMLType::Q8_0},
+            {"output_hc_up.weight", {hc_lr, hc * dim}, q4::GGMLType::Q8_0},
+            {"per_layer_token_embd.weight", {32, 32}, q4::GGMLType::Q4_0},
+        };
+        std::vector<bool> rec(nl, true);
+        std::vector<int32_t> comp(nl, 0);
+        rec[1] = false;
+        comp[1] = 4;
+        for (uint32_t l = 0; l < nl; ++l) {
+            const std::string p = "blk." + std::to_string(l) + ".";
+            specs.push_back({p + "hc_attn_norm.weight", {hc * dim}, q4::GGMLType::F32});
+            specs.push_back({p + "hc_attn_down_inject.weight", {hc * dim, hc_lr + hc}, q4::GGMLType::Q8_0});
+            specs.push_back({p + "hc_attn_up.weight", {hc_lr, hc * dim}, q4::GGMLType::Q8_0});
+            specs.push_back({p + "hc_ffn_norm.weight", {hc * dim}, q4::GGMLType::F32});
+            specs.push_back({p + "hc_ffn_down_inject.weight", {hc * dim, hc_lr + hc}, q4::GGMLType::Q8_0});
+            specs.push_back({p + "hc_ffn_up.weight", {hc_lr, hc * dim}, q4::GGMLType::Q8_0});
+            specs.push_back({p + "ffn_gate_inp.weight", {dim, n_exp}, q4::GGMLType::F32});
+            specs.push_back({p + "ffn_gate_exps.weight", {dim, ff_exp, n_exp}, q4::GGMLType::IQ3_S});
+            specs.push_back({p + "ffn_up_exps.weight", {dim, ff_exp, n_exp}, q4::GGMLType::IQ3_S});
+            specs.push_back({p + "ffn_down_exps.weight", {ff_exp, dim, n_exp}, q4::GGMLType::Q4_K});
+            specs.push_back({p + "ffn_gate_inp_shexp.weight", {dim}, q4::GGMLType::F32});
+            specs.push_back({p + "ffn_gate_shexp.weight", {dim, ff_shexp}, q4::GGMLType::Q8_0});
+            specs.push_back({p + "ffn_up_shexp.weight", {dim, ff_shexp}, q4::GGMLType::Q8_0});
+            specs.push_back({p + "ffn_down_shexp.weight", {ff_shexp, dim}, q4::GGMLType::Q8_0});
+            if (rec[l]) {
+                specs.push_back({p + "attn_qkv_gate.weight", {dim, 2 * 2 * 32 + 256}, q4::GGMLType::Q8_0});
+                specs.push_back({p + "ssm_beta_alpha.weight", {dim, 8}, q4::GGMLType::Q8_0});
+                specs.push_back({p + "ssm_conv1d.weight", {4, 2 * 2 * 32 + 128}, q4::GGMLType::F32});
+                specs.push_back({p + "ssm_a", {4}, q4::GGMLType::F32});
+                specs.push_back({p + "ssm_dt.bias", {4}, q4::GGMLType::F32});
+                specs.push_back({p + "ssm_norm.weight", {32}, q4::GGMLType::F32});
+                specs.push_back({p + "ssm_out.weight", {128, dim}, q4::GGMLType::Q8_0});
+            } else {
+                specs.push_back({p + "attn_q.weight", {dim, 2 * n_head * head_dim}, q4::GGMLType::Q8_0});
+                specs.push_back({p + "attn_k.weight", {dim, n_kv * head_dim}, q4::GGMLType::Q8_0});
+                specs.push_back({p + "attn_v.weight", {dim, n_kv * head_dim}, q4::GGMLType::Q8_0});
+                specs.push_back({p + "attn_output.weight", {n_head * head_dim, dim}, q4::GGMLType::Q8_0});
+                specs.push_back({p + "attn_q_norm.weight", {head_dim}, q4::GGMLType::F32});
+                specs.push_back({p + "attn_k_norm.weight", {head_dim}, q4::GGMLType::F32});
+                specs.push_back({p + "indexer.q_proj.weight", {dim, 64}, q4::GGMLType::BF16});
+                specs.push_back({p + "indexer.k_proj.weight", {dim, 32}, q4::GGMLType::BF16});
+                specs.push_back({p + "indexer.q_norm.weight", {32}, q4::GGMLType::F32});
+                specs.push_back({p + "indexer.k_norm.weight", {32}, q4::GGMLType::F32});
+                specs.push_back({p + "ple_key.weight", {dim, hc * dim}, q4::GGMLType::Q8_0});
+                specs.push_back({p + "ple_value.weight", {dim, dim}, q4::GGMLType::Q8_0});
+                specs.push_back({p + "ple_conv1d.weight", {4, hc * dim}, q4::GGMLType::BF16});
+                specs.push_back({p + "ple_norm_key.weight", {hc * dim}, q4::GGMLType::F32});
+                specs.push_back({p + "ple_norm_query.weight", {hc * dim}, q4::GGMLType::F32});
+                specs.push_back({p + "ple_norm_conv.weight", {hc * dim}, q4::GGMLType::F32});
+            }
+        }
+        std::vector<uint64_t> ple_off(16), ple_voc(16, 2);
+        for (size_t i = 0; i < 16; ++i) ple_off[i] = i * 2;
+        std::vector<std::string> tokens(vocab);
+        for (size_t i = 0; i < vocab; ++i) tokens[i] = "t" + std::to_string(i);
+
+        GgufBuilder bb;
+        bb.write_header(3, specs.size(), 40);
+        bb.write_kv_str("general.architecture", "qwen4exp");
+        bb.write_kv_u32("qwen4exp.block_count", nl);
+        bb.write_kv_u32("qwen4exp.context_length", 4096);
+        bb.write_kv_u32("qwen4exp.embedding_length", 256);
+        bb.write_kv_u32("qwen4exp.attention.head_count", 4);
+        bb.write_kv_u32("qwen4exp.attention.head_count_kv", 2);
+        bb.write_kv_f32("qwen4exp.rope.freq_base", 1e7f);
+        bb.write_kv_f32("qwen4exp.attention.layer_norm_rms_epsilon", 1e-6f);
+        bb.write_kv_u32("qwen4exp.expert_count", 16);
+        bb.write_kv_u32("qwen4exp.expert_used_count", 4);
+        bb.write_kv_u32("qwen4exp.attention.key_length", 64);
+        bb.write_kv_u32("qwen4exp.attention.value_length", 64);
+        bb.write_kv_u32("qwen4exp.expert_feed_forward_length", 256);
+        bb.write_kv_u32("qwen4exp.expert_shared_feed_forward_length", 256);
+        bb.write_kv_u32("qwen4exp.nextn_predict_layers", 0);
+        bb.write_kv_u32("qwen4exp.ssm.conv_kernel", 4);
+        bb.write_kv_u32("qwen4exp.ssm.state_size", 32);
+        bb.write_kv_u32("qwen4exp.ssm.group_count", 2);
+        bb.write_kv_u32("qwen4exp.ssm.time_step_rank", 4);
+        bb.write_kv_u32("qwen4exp.ssm.inner_size", 128);
+        bb.write_kv_bool_array("qwen4exp.attention.recurrent_layers", rec);
+        bb.write_kv_u32("qwen4exp.full_attention_interval", 4);
+        bb.write_kv_u32("qwen4exp.rope.dimension_count", 16);
+        bb.write_kv_u32("qwen4exp.hyper_connection.count", 4);
+        bb.write_kv_u32("qwen4exp.hyper_connection.low_rank", 32);
+        bb.write_kv_u32("qwen4exp.attention.indexer.head_count", 2);
+        bb.write_kv_u32("qwen4exp.attention.indexer.key_length", 32);
+        bb.write_kv_u32("qwen4exp.attention.indexer.top_k", 2048);
+        bb.write_kv_i32_array("qwen4exp.attention.compress_ratios", comp);
+        bb.write_kv_i32_array("qwen4exp.ple.layers", {1});
+        bb.write_kv_u32("qwen4exp.ple.ngram_size", 3);
+        bb.write_kv_u32("qwen4exp.ple.heads_per_ngram", 8);
+        bb.write_kv_u32("qwen4exp.ple.conv_kernel", 4);
+        bb.write_kv_u32("qwen4exp.ple.eos_token_id", 2);
+        bb.write_kv_u32("qwen4exp.ple.image_token_id", 3);
+        bb.write_kv_u32("qwen4exp.embedding_length_per_layer_input", 32);
+        bb.write_kv_u64_array("qwen4exp.ple.layer_multipliers", {11ULL, 22ULL, 33ULL});
+        bb.write_kv_u64_array("qwen4exp.ple.head_offsets", ple_off);
+        bb.write_kv_u64_array("qwen4exp.ple.head_vocab_sizes", ple_voc);
+        bb.write_kv_str_array("tokenizer.ggml.tokens", tokens);
+
+        uint64_t cur_off = 0;
+        for (auto& s : specs) {
+            s.n_bytes = compute_tensor_bytes(s.type, s.dims);
+            s.rel_offset = cur_off;
+            bb.write_tensor_info(s.name, s.dims, static_cast<uint32_t>(s.type), cur_off);
+            cur_off += ((s.n_bytes + 31ULL) & ~31ULL);
+        }
+        bb.pad_to(32);
+        const size_t data_start = bb.bytes().size();
+        bb.bytes().resize(data_start + static_cast<size_t>(cur_off), 0);
+        for (const auto& s : specs) {
+            if (s.name.find("ffn_gate_exps.weight") != std::string::npos) {
+                for (size_t i = 0; i < s.n_bytes; ++i) {
+                    bb.bytes()[data_start + s.rel_offset + i] = static_cast<uint8_t>((i + 13) & 0xFFu);
+                }
+            }
+        }
+        std::ofstream bf(big_tmp.path, std::ios::binary);
+        bf.write(reinterpret_cast<const char*>(bb.bytes().data()),
+                 static_cast<std::streamsize>(bb.bytes().size()));
+        bf.close();
+
+        q4::GGUFReader rb;
+        Q4_EXPECT_TRUE(rb.open(big_tmp.path.wstring()).is_ok());
+        q4::Qwen4Config cfgb;
+        Q4_EXPECT_TRUE(q4::parse_qwen4_config(rb, cfgb).is_ok());
+        q4::NvmeStore sb;
+        Q4_EXPECT_TRUE(sb.open(big_tmp.path.wstring(), true).is_ok());
+
+        // Compute exact 140-slot budget using smaller IQ3_S/Q4_K slot size
+        const size_t gb = q4::row_bytes(q4::GGMLType::IQ3_S, 256) * 256;
+        const size_t ub = gb;
+        const size_t db = q4::row_bytes(q4::GGMLType::Q4_K, 256) * 256;
+        const size_t slot_raw = ((gb + 255) & ~255ULL) + ((ub + 255) & ~255ULL) + db;
+        const size_t slot_4k = (slot_raw + 4095ULL) & ~4095ULL;
+
+        q4::ExpertCache big_cache;
+        Q4_EXPECT_TRUE(big_cache.init(rb, cfgb, &sb, 0, 140 * slot_4k, false).is_ok());
+        Q4_EXPECT_EQ(big_cache.ram_slot_count(), 140u);
+
+        // Warm {0, 1} on layer 0 heavily (15 hits), then stream all 160 experts across 10 layers
+        const uint16_t hot2[2] = {0, 1};
+        q4::ExpertView hv[2];
+        for (int it = 0; it < 15; ++it) {
+            Q4_EXPECT_TRUE(big_cache.fetch_ram_batch(0, hot2, 2, hv).is_ok());
+            big_cache.release_ram_batch(0, hot2, 2);
+        }
+        uint16_t eids16[16];
+        for (uint16_t e = 0; e < 16; ++e) eids16[e] = e;
+        q4::ExpertView ev16[16];
+        for (uint16_t l = 0; l < nl; ++l) {
+            Q4_EXPECT_TRUE(big_cache.fetch_ram_batch(l, eids16, 16, ev16).is_ok());
+            big_cache.release_ram_batch(l, eids16, 16);
+        }
+        // Re-fetch {0, 1} on layer 0 (with 140 slots and 160 total, bounded sampled eviction
+        // MUST keep high-hit {0, 1} resident in Tier-2 RAM).
+        q4::Profiler p_big;
+        Q4_EXPECT_TRUE(big_cache.fetch_ram_batch(0, hot2, 2, hv, &p_big).is_ok());
+        Q4_EXPECT_EQ(p_big.tier_hits(2), 2ULL);
+        Q4_EXPECT_EQ(static_cast<const uint8_t*>(hv[0].gate)[0], 13u);
+        big_cache.release_ram_batch(0, hot2, 2);
+    }
 }
 
 int main() { return q4test::run_all(); }
