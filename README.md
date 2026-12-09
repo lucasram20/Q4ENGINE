@@ -72,35 +72,6 @@ Measured directly with `q4engine.exe` on **NVIDIA GeForce RTX 3050 Ti Laptop (4,
 
 ---
 
-## 📍 Implementation Status (Milestones 1–4 Complete — Tasks 1–14)
-
-All 14 tasks across Milestones 1–4 are complete, zero-warning on MSVC `/W4` + `nvcc`, and verified with **14/14 `ctest` PASS**:
-
-- **Milestone 1 (Tasks 1–4) — Core Foundation, GGUF Parser & Tokenizer:**
-  - **Task 1:** CMake build system, `q4::Status`, GGML packed structs (`F32`, `F16`, `BF16`, `Q4_0`, `Q8_0`, `Q4_K`, `IQ3_S`, `IQ4_XS`), `kIQ3SGrid[512]`, `kIQ4NLValues[16]` (`test_types`).
-  - **Task 2:** Spin-then-park `ThreadPool` (`_mm_pause()` + `std::condition_variable`) and atomic `Profiler` (`test_thread_pool`).
-  - **Task 3:** Header-only GGUF v3 reader (`GGUFReader`) and `qwen4exp` config validator across all 912 tensors (`test_gguf`).
-  - **Task 4:** GPT-2 byte-level BPE `Tokenizer` + Qwen4 ChatML / `<think>` template formatter (`test_tokenizer`).
-- **Milestone 2 (Tasks 5–7) — CPU Kernels, Unbuffered NVMe & 3-Tier Memory Manager:**
-  - **Task 5:** Scalar golden reference + runtime CPUID-dispatched AVX-512F/AVX2 fused GEMV & SwiGLU (`quant_cpu.*`, `quant_avx512.*`, `test_quant_cpu`).
-  - **Task 6:** Win32 `OVERLAPPED` `FILE_FLAG_NO_BUFFERING` `NvmeStore` and direct 72 B/row `PleCache` with 64 MB LRU (`test_nvme_ple`).
-  - **Task 7:** Live `cudaMemGetInfo` / `GlobalMemoryStatusEx` graceful-degradation `MemoryPlan` and 3-tier LFU/LRU `ExpertCache` (`test_expert_cache`).
-- **Milestone 3 (Tasks 8–11) — CUDA `sm_86` Operators, Unified State & Concurrent MoE:**
-  - **Task 8:** `CudaContext` (`<= 64 MiB` pinned mailbox cap) + Ampere `sm_86` quantized GEMV & tiled prefill kernels (`test_quant_cuda`).
-  - **Task 9:** CUDA kernels for Hyper-Connections, PLE signed-sqrt gate + dilated conv1d, Gated DeltaNet `32×128×128` recurrence, and QSA sparse attention over `Q8_0` KV (`test_qwen4_ops`).
-  - **Task 10:** Unified `KvState` (`Q8_0` KV + QSA indexer + DeltaNet + conv histories) with automatic GPU/host MTP snapshot & rollback (`test_kv_rollback`).
-  - **Task 11:** Concurrent GPU/CPU 3-tier MoE router, shared expert, Tier-1 VRAM runner, and batched AVX-512 CPU runner (`test_moe_hybrid`).
-- **Milestone 4 (Tasks 12–14) — Full Trunk Forward, `blk.40` MTP, CLI & OpenAI HTTP/SSE Server:**
-  - **Task 12:** 40-layer `Qwen4Model` trunk executor with async PLE overlap behind `blk.0`, chunked prefill (`<= 32`), and live `AD-IQ3_S.gguf` greedy coherence (`test_forward_parity`).
-  - **Task 13:** `Sampler` (temp, top-k, top-p, min-p, repeat/presence penalties) and `blk.40` `MtpDrafter` passing 32/32 bit-exact greedy parity (`test_mtp_sampler`).
-  - **Task 14:** `q4engine.exe` CLI, interactive streaming REPL, `--bench` profiler, and native Winsock2 OpenAI-compatible SSE server (`test_http_server`).
-
-📖 Full architecture and task breakdown:
-- [Design Specification](docs/superpowers/specs/2026-12-08-q4engine-design.md)
-- [Implementation Plan](docs/superpowers/plans/2026-12-08-q4engine-implementation.md)
-
----
-
 ## 🛠️ How to Build & Run
 
 ### Prerequisites
