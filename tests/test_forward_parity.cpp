@@ -49,13 +49,13 @@ Q4_TEST(error_handling_unloaded_and_missing_file) {
     Q4_EXPECT_TRUE(!model.forward_multi(&tok, 1, dummy_logits.data()).is_ok());
     Q4_EXPECT_TRUE(!model.lookup_token_embedding(0, dummy_logits.data()).is_ok());
 
-    auto st = model.load(L"G:\\Qwen4-35B\\models\\does_not_exist_12345.gguf", 512, 0, 256, false, 4);
+    auto st = model.load(L"models\\does_not_exist_12345.gguf", 512, 0, 256, false, 4);
     Q4_EXPECT_TRUE(!st.is_ok());
 }
 
 Q4_TEST(live_ad_iq3_s_coherence_memory_and_multi_parity) {
-    const std::wstring model_path = L"G:\\Qwen4-35B\\models\\Qwen4-35B-A3B-Uncensored-AD-IQ3_S.gguf";
-    if (!std::filesystem::exists(model_path)) {
+    const std::wstring model_path = q4test::find_model_file(L"Qwen4-35B-A3B-Uncensored-AD-IQ3_S.gguf");
+    if (model_path.empty() || !std::filesystem::exists(model_path)) {
         std::printf("Skipping live test (model not found at default path)\n");
         return;
     }

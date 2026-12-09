@@ -552,8 +552,8 @@ Q4_TEST(synthetic_qwen4_config_validation) {
 }
 
 Q4_TEST(parse_live_ad_iq3_s_if_present) {
-    const std::wstring p = L"G:\\Qwen4-35B\\models\\Qwen4-35B-A3B-Uncensored-AD-IQ3_S.gguf";
-    if (!std::filesystem::exists(p)) {
+    const std::wstring p = q4test::find_model_file(L"Qwen4-35B-A3B-Uncensored-AD-IQ3_S.gguf");
+    if (p.empty() || !std::filesystem::exists(p)) {
         std::printf("  [SKIP] Live GGUF not found\n");
         return;
     }
@@ -707,8 +707,8 @@ Q4_TEST(synthetic_v12_quant_types_and_ad_iq2_xs_config) {
 }
 
 Q4_TEST(parse_live_ad_iq2_xs_if_present) {
-    const std::wstring p = L"G:\\Qwen4-35B\\models\\Qwen4-35B-A3B-Uncensored-AD-IQ2_XS.gguf";
-    if (!std::filesystem::exists(p)) {
+    const std::wstring p = q4test::find_model_file(L"Qwen4-35B-A3B-Uncensored-AD-IQ2_XS.gguf");
+    if (p.empty() || !std::filesystem::exists(p)) {
         std::printf("  [SKIP] Live AD-IQ2_XS GGUF not found\n");
         return;
     }

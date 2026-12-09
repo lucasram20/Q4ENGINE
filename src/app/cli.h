@@ -53,6 +53,14 @@ struct CliOptions {
     uint16_t port = 8080;
 };
 
+/// Resolves a relative model path against CWD, %Q4ENGINE_HOME%, and executable-relative roots.
+std::wstring resolve_model_path(const std::wstring& requested_path);
+
+/// Purely testable overload resolving relative paths against injected env_home and exe_dir roots.
+std::wstring resolve_model_path_with_roots(const std::wstring& requested_path,
+                                           const std::wstring& env_home,
+                                           const std::wstring& exe_dir);
+
 /// Prints command-line usage and options to stdout.
 void print_cli_usage(const char* argv0);
 

@@ -2,7 +2,11 @@
 #include "app/cli.h"
 #include "core/thermal.h"
 
+#include <windows.h>
+
 #include <cstdio>
+#include <filesystem>
+#include <fstream>
 #include <string>
 #include <vector>
 
@@ -223,6 +227,139 @@ Q4_TEST(thermal_live_nvml_smoke_or_graceful_skip) {
     Q4_EXPECT_EQ(monitor.max_gpu_temp_c(), 0);
     monitor.pace_if_hot();
     Q4_EXPECT_EQ(monitor.telemetry().pace_events, static_cast<uint64_t>(0));
+}
+
+namespace {
+
+struct TempDirGuard {
+    std::filesystem::path dir;
+    explicit TempDirGuard(const std::wstring& suffix) {
+        std::error_code ec;
+        const std::filesystem::path base = std::filesystem::temp_directory_path(ec);
+        dir = base / (L"q4_cli_path_test_" + std::to_wstring(::GetCurrentProcessId()) + L"_" + suffix);
+        std::filesystem::remove_all(dir, ec);
+        std::filesystem::create_directories(dir, ec);
+    }
+    ~TempDirGuard() {
+        std::error_code ec;
+        std::filesystem::remove_all(dir, ec);
+    }
+};
+
+struct CwdGuard {
+    std::filesystem::path orig;
+    explicit CwdGuard(const std::filesystem::path& next) {
+        std::error_code ec;
+        orig = std::filesystem::current_path(ec);
+        std::filesystem::current_path(next, ec);
+    }
+    ~CwdGuard() {
+        std::error_code ec;
+        if (!orig.empty()) {
+            std::filesystem::current_path(orig, ec);
+        }
+    }
+};
+
+struct EnvVarGuard {
+    std::wstring name;
+    std::wstring prev_val;
+    bool had_prev = false;
+
+    EnvVarGuard(const wchar_t* var_name, const std::wstring& new_val)
+        : name(var_name) {
+        const DWORD len = ::GetEnvironmentVariableW(name.c_str(), nullptr, 0);
+        if (len > 0) {
+            std::wstring buf(len, L'\0');
+            const DWORD written = ::GetEnvironmentVariableW(name.c_str(), buf.data(), len);
+            if (written > 0 && written < len) {
+                buf.resize(written);
+                prev_val = std::move(buf);
+                had_prev = true;
+            }
+        }
+        ::SetEnvironmentVariableW(name.c_str(), new_val.empty() ? nullptr : new_val.c_str());
+    }
+
+    ~EnvVarGuard() {
+        ::SetEnvironmentVariableW(name.c_str(), had_prev ? prev_val.c_str() : nullptr);
+    }
+};
+
+void write_dummy_file(const std::filesystem::path& p) {
+    std::error_code ec;
+    std::filesystem::create_directories(p.parent_path(), ec);
+    std::ofstream ofs(p, std::ios::binary);
+    ofs << "GGUF";
+}
+
+} // namespace
+
+Q4_TEST(cli_resolve_model_path_with_roots_precedence) {
+    TempDirGuard sandbox(L"roots");
+    const std::filesystem::path cwd_dir = sandbox.dir / L"cwd";
+    const std::filesystem::path home_dir = sandbox.dir / L"home";
+    const std::filesystem::path repo_dir = sandbox.dir / L"repo";
+    const std::filesystem::path bin_dir = repo_dir / L"bin";
+    const std::filesystem::path build_rel_dir = repo_dir / L"build" / L"Release";
+
+    std::error_code ec;
+    std::filesystem::create_directories(cwd_dir, ec);
+    std::filesystem::create_directories(home_dir, ec);
+    std::filesystem::create_directories(bin_dir, ec);
+    std::filesystem::create_directories(build_rel_dir, ec);
+
+    CwdGuard cwd_guard(cwd_dir);
+    const std::wstring rel = L"models\\q4_test_dummy.gguf";
+
+    // 1. Unresolved relative path returns requested path unchanged.
+    Q4_EXPECT_EQ(
+        q4::resolve_model_path_with_roots(rel, home_dir.wstring(), build_rel_dir.wstring()),
+        rel);
+
+    // 2. <exe_dir>\..\..\<req> (build\Release\q4engine.exe -> repo\models\...)
+    const std::filesystem::path repo_model = (repo_dir / L"models" / L"q4_test_dummy.gguf").lexically_normal();
+    write_dummy_file(repo_model);
+    Q4_EXPECT_EQ(
+        q4::resolve_model_path_with_roots(rel, L"", build_rel_dir.wstring()),
+        repo_model.wstring());
+
+    // 3. <exe_dir>\..\<req> (bin\q4engine.exe -> repo\models\...)
+    Q4_EXPECT_EQ(
+        q4::resolve_model_path_with_roots(rel, L"", bin_dir.wstring()),
+        repo_model.wstring());
+
+    // 4. <exe_dir>\<req> beats <exe_dir>\..\<req>.
+    const std::filesystem::path bin_model = (bin_dir / L"models" / L"q4_test_dummy.gguf").lexically_normal();
+    write_dummy_file(bin_model);
+    Q4_EXPECT_EQ(
+        q4::resolve_model_path_with_roots(rel, L"", bin_dir.wstring()),
+        bin_model.wstring());
+
+    // 5. Q4ENGINE_HOME beats <exe_dir> (and handles trailing separator).
+    const std::filesystem::path home_model = (home_dir / L"models" / L"q4_test_dummy.gguf").lexically_normal();
+    write_dummy_file(home_model);
+    Q4_EXPECT_EQ(
+        q4::resolve_model_path_with_roots(rel, home_dir.wstring() + L"\\", bin_dir.wstring()),
+        home_model.wstring());
+
+    // 6. Existing CWD file beats Q4ENGINE_HOME and <exe_dir>.
+    const std::filesystem::path cwd_model = cwd_dir / L"models" / L"q4_test_dummy.gguf";
+    write_dummy_file(cwd_model);
+    Q4_EXPECT_EQ(
+        q4::resolve_model_path_with_roots(rel, home_dir.wstring(), bin_dir.wstring()),
+        rel);
+
+    // 7. Absolute path is returned unchanged without probing roots.
+    const std::wstring abs_missing = (sandbox.dir / L"nonexistent" / L"abs.gguf").wstring();
+    Q4_EXPECT_EQ(
+        q4::resolve_model_path_with_roots(abs_missing, home_dir.wstring(), bin_dir.wstring()),
+        abs_missing);
+
+    // 8. Live resolve_model_path reads %Q4ENGINE_HOME% when absent from CWD.
+    std::filesystem::remove(cwd_model, ec);
+    EnvVarGuard env_guard(L"Q4ENGINE_HOME", home_dir.wstring());
+    Q4_EXPECT_EQ(q4::resolve_model_path(rel), home_model.wstring());
 }
 
 int main() {

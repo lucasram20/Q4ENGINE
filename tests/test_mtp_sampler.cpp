@@ -178,8 +178,8 @@ Q4_TEST(mtp_drafter_unloaded_behavior) {
 
 Q4_TEST(mtp_live_32_token_greedy_parity) {
     const std::wstring model_path =
-        L"G:\\Qwen4-35B\\models\\Qwen4-35B-A3B-Uncensored-AD-IQ3_S.gguf";
-    if (!std::filesystem::exists(model_path)) {
+        q4test::find_model_file(L"Qwen4-35B-A3B-Uncensored-AD-IQ3_S.gguf");
+    if (model_path.empty() || !std::filesystem::exists(model_path)) {
         std::printf("  [SKIP] live model not found; skipping live 32-token MTP parity test\n");
         return;
     }

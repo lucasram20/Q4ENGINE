@@ -416,6 +416,105 @@ Q4_TEST(http_routes_chunked_and_think_angle_brackets) {
     server.stop();
 }
 
+Q4_TEST(http_stats_endpoint_default_and_custom) {
+    WsaScope wsa;
+    Q4_EXPECT_TRUE(wsa.ok);
+
+    q4::HttpServer::Config cfg;
+    cfg.port = 0;
+    cfg.model_id = "qwen4-35b-a3b";
+
+    // 1. Default server without stats_fn returns 200 {"status":"ok"}.
+    {
+        q4::HttpServer server(cfg, [](const q4::ChatCompletionRequest&,
+                                      const q4::TokenSink&,
+                                      q4::GenerateStats&) {
+            return q4::Status::ok();
+        });
+        Q4_EXPECT_TRUE(server.start().is_ok());
+        const uint16_t port = server.bound_port();
+
+        const RawHttpResponse def_res = http_get(port, "/v1/stats");
+        Q4_EXPECT_EQ(def_res.status_code, 200);
+        Q4_EXPECT_TRUE(def_res.headers.find("application/json") != std::string::npos);
+        q4::json::Value dj;
+        Q4_EXPECT_TRUE(q4::json::parse(def_res.body, dj).is_ok());
+        Q4_EXPECT_TRUE(dj.find("status") != nullptr && dj.find("status")->str_val == "ok");
+
+        const RawHttpResponse bad_method = http_post_json(port, "/v1/stats", "{}");
+        Q4_EXPECT_EQ(bad_method.status_code, 405);
+
+        // 2. set_stats_fn dynamically serves live telemetry JSON.
+        std::atomic<int> calls{0};
+        server.set_stats_fn([&]() -> std::string {
+            const int c = calls.fetch_add(1) + 1;
+            return std::string(
+                "{\"model\":\"Qwen4-35B-A3B-Uncensored-AD-IQ2_XS.gguf\","
+                "\"profile\":\"fast-2bit\","
+                "\"expert_io\":\"mmap\","
+                "\"ctx\":8192,"
+                "\"threads\":6,"
+                "\"gpu_temp_c\":") + std::to_string(60 + c) +
+                ",\"gpu_peak_temp_c\":68,"
+                "\"gpu_power_w\":28.5,"
+                "\"max_gpu_temp_c\":78,"
+                "\"vram_used_mib\":3950.2,"
+                "\"vram_total_mib\":4095.5,"
+                "\"ram_ws_mib\":6800.0,"
+                "\"last_decode_tok_s\":8.42,"
+                "\"last_prefill_tok_s\":21.1,"
+                "\"mtp_enabled\":true,"
+                "\"mtp_acceptance_pct\":85.5,"
+                "\"tier_vram_pct\":28.1,"
+                "\"tier_ram_pct\":71.9,"
+                "\"tier_nvme_pct\":0.0}";
+        });
+
+        const RawHttpResponse s1 = http_get(port, "/v1/stats");
+        Q4_EXPECT_EQ(s1.status_code, 200);
+        q4::json::Value sj1;
+        Q4_EXPECT_TRUE(q4::json::parse(s1.body, sj1).is_ok());
+        Q4_EXPECT_EQ(sj1.find("model")->str_val, std::string("Qwen4-35B-A3B-Uncensored-AD-IQ2_XS.gguf"));
+        Q4_EXPECT_EQ(sj1.find("profile")->str_val, std::string("fast-2bit"));
+        Q4_EXPECT_EQ(sj1.find("gpu_temp_c")->int_val, 61LL);
+        Q4_EXPECT_NEAR(sj1.find("last_decode_tok_s")->num_val, 8.42, 1e-6);
+        Q4_EXPECT_TRUE(sj1.find("mtp_enabled")->bool_val);
+
+        const RawHttpResponse s2 = http_get(port, "/v1/stats");
+        Q4_EXPECT_EQ(s2.status_code, 200);
+        q4::json::Value sj2;
+        Q4_EXPECT_TRUE(q4::json::parse(s2.body, sj2).is_ok());
+        Q4_EXPECT_EQ(sj2.find("gpu_temp_c")->int_val, 62LL);
+
+        // /health remains unchanged.
+        const RawHttpResponse h = http_get(port, "/health");
+        Q4_EXPECT_EQ(h.status_code, 200);
+        q4::json::Value hj;
+        Q4_EXPECT_TRUE(q4::json::parse(h.body, hj).is_ok());
+        Q4_EXPECT_EQ(hj.find("status")->str_val, std::string("ok"));
+        Q4_EXPECT_EQ(hj.find("model")->str_val, std::string("qwen4-35b-a3b"));
+
+        server.stop();
+    }
+
+    // 3. 3-argument constructor overload also works.
+    {
+        q4::HttpServer server(
+            cfg,
+            [](const q4::ChatCompletionRequest&, const q4::TokenSink&, q4::GenerateStats&) {
+                return q4::Status::ok();
+            },
+            []() -> std::string { return "{\"profile\":\"quality-3bit\"}"; });
+        Q4_EXPECT_TRUE(server.start().is_ok());
+        const RawHttpResponse r = http_get(server.bound_port(), "/v1/stats");
+        Q4_EXPECT_EQ(r.status_code, 200);
+        q4::json::Value j;
+        Q4_EXPECT_TRUE(q4::json::parse(r.body, j).is_ok());
+        Q4_EXPECT_EQ(j.find("profile")->str_val, std::string("quality-3bit"));
+        server.stop();
+    }
+}
+
 int main() {
     return q4test::run_all();
 }

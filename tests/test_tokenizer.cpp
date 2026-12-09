@@ -357,8 +357,8 @@ Q4_TEST(reject_invalid_tokenizer_metadata) {
 }
 
 Q4_TEST(live_ad_iq3_s_248320_vocab_roundtrip) {
-    const std::wstring path = L"G:\\Qwen4-35B\\models\\Qwen4-35B-A3B-Uncensored-AD-IQ3_S.gguf";
-    if (!std::filesystem::exists(path)) {
+    const std::wstring path = q4test::find_model_file(L"Qwen4-35B-A3B-Uncensored-AD-IQ3_S.gguf");
+    if (path.empty() || !std::filesystem::exists(path)) {
         std::printf("  [SKIP] live model not found\n");
         return;
     }

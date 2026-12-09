@@ -847,8 +847,13 @@ struct HttpServer::ConnectionSlot {
 
 static_assert(sizeof(SOCKET) == sizeof(uintptr_t), "SOCKET must fit in uintptr_t");
 
-HttpServer::HttpServer(Config cfg, GenerateFn gen_fn)
-    : cfg_(std::move(cfg)), gen_fn_(std::move(gen_fn)) {}
+HttpServer::HttpServer(Config cfg, GenerateFn gen_fn, StatsFn stats_fn)
+    : cfg_(std::move(cfg)), gen_fn_(std::move(gen_fn)), stats_fn_(std::move(stats_fn)) {}
+
+void HttpServer::set_stats_fn(StatsFn fn) {
+    std::lock_guard<std::mutex> lock(stats_mu_);
+    stats_fn_ = std::move(fn);
+}
 
 HttpServer::~HttpServer() {
     stop();
@@ -1197,6 +1202,27 @@ void HttpServer::handle_client(uintptr_t sock_handle) {
                 json::quote_string(cfg_.model_id) +
                 ",\"object\":\"model\",\"created\":1700000000,\"owned_by\":\"q4engine\"}]}";
             send_http_response(sock, 200, "OK", "application/json", models_json);
+        }
+        ::shutdown(sock, SD_BOTH);
+        ::closesocket(sock);
+        return;
+    }
+
+    if (target == "/v1/stats") {
+        if (method != "GET") {
+            send_json_error(sock, 405, "Method Not Allowed", "Expected GET /v1/stats",
+                            "invalid_request_error", "method_not_allowed");
+        } else {
+            StatsFn fn;
+            {
+                std::lock_guard<std::mutex> lock(stats_mu_);
+                fn = stats_fn_;
+            }
+            std::string stats_json = fn ? fn() : std::string("{\"status\":\"ok\"}");
+            if (stats_json.empty()) {
+                stats_json = "{\"status\":\"ok\"}";
+            }
+            send_http_response(sock, 200, "OK", "application/json", stats_json);
         }
         ::shutdown(sock, SD_BOTH);
         ::closesocket(sock);

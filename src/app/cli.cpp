@@ -19,6 +19,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <filesystem>
 #include <iostream>
 #include <limits>
 #include <mutex>
@@ -60,6 +61,77 @@ std::wstring narrow_to_wide(const std::string& s) {
     std::wstring out(static_cast<size_t>(n), L'\0');
     ::MultiByteToWideChar(cp, flags, s.data(), static_cast<int>(s.size()), out.data(), n);
     return out;
+}
+
+std::string wide_to_narrow(const std::wstring& w) {
+    if (w.empty()) {
+        return {};
+    }
+    const int n = ::WideCharToMultiByte(CP_UTF8, 0, w.data(), static_cast<int>(w.size()),
+                                        nullptr, 0, nullptr, nullptr);
+    if (n <= 0) {
+        std::string fallback;
+        fallback.reserve(w.size());
+        for (wchar_t ch : w) {
+            fallback.push_back(static_cast<char>(ch & 0xFF));
+        }
+        return fallback;
+    }
+    std::string out(static_cast<size_t>(n), '\0');
+    ::WideCharToMultiByte(CP_UTF8, 0, w.data(), static_cast<int>(w.size()),
+                          out.data(), n, nullptr, nullptr);
+    return out;
+}
+
+bool regular_file_exists_w(const std::wstring& path) {
+    if (path.empty()) {
+        return false;
+    }
+    const DWORD attrs = ::GetFileAttributesW(path.c_str());
+    return (attrs != INVALID_FILE_ATTRIBUTES) && ((attrs & FILE_ATTRIBUTE_DIRECTORY) == 0);
+}
+
+std::wstring strip_trailing_seps(std::wstring dir) {
+    while (dir.size() > 1 && (dir.back() == L'\\' || dir.back() == L'/')) {
+        if (dir.size() == 3 && dir[1] == L':') {
+            break;
+        }
+        dir.pop_back();
+    }
+    return dir;
+}
+
+std::wstring get_env_var_w(const wchar_t* name) {
+    const DWORD len = ::GetEnvironmentVariableW(name, nullptr, 0);
+    if (len == 0) {
+        return {};
+    }
+    std::wstring val(len, L'\0');
+    const DWORD written = ::GetEnvironmentVariableW(name, val.data(), len);
+    if (written == 0 || written >= len) {
+        return {};
+    }
+    val.resize(written);
+    return val;
+}
+
+std::wstring get_executable_dir_w() {
+    std::wstring buf(MAX_PATH, L'\0');
+    while (true) {
+        const DWORD n = ::GetModuleFileNameW(nullptr, buf.data(), static_cast<DWORD>(buf.size()));
+        if (n == 0) {
+            return {};
+        }
+        if (n < buf.size() - 1) {
+            buf.resize(n);
+            break;
+        }
+        if (buf.size() >= 32768) {
+            return {};
+        }
+        buf.resize(buf.size() * 2);
+    }
+    return std::filesystem::path(buf).parent_path().wstring();
 }
 
 bool parse_int_strict(const char* s, int& out) {
@@ -229,6 +301,38 @@ void print_runtime_memory_telemetry(const MtpDrafter& drafter,
     }
 }
 
+struct LiveServerTelemetry {
+    std::mutex thermal_mu;
+    std::atomic<double> last_prefill_tok_s{0.0};
+    std::atomic<double> last_decode_tok_s{0.0};
+    std::atomic<uint64_t> mtp_draft_tokens{0};
+    std::atomic<uint64_t> mtp_accepted_tokens{0};
+};
+
+void thermal_sample_safe(ThermalGuard* thermal, LiveServerTelemetry* live) {
+    if (thermal == nullptr) {
+        return;
+    }
+    if (live != nullptr) {
+        std::lock_guard<std::mutex> lock(live->thermal_mu);
+        thermal->sample();
+    } else {
+        thermal->sample();
+    }
+}
+
+void thermal_pace_safe(ThermalGuard* thermal, LiveServerTelemetry* live) {
+    if (thermal == nullptr) {
+        return;
+    }
+    if (live != nullptr) {
+        std::lock_guard<std::mutex> lock(live->thermal_mu);
+        thermal->pace_if_hot();
+    } else {
+        thermal->pace_if_hot();
+    }
+}
+
 Status generate_chat_turn(Qwen4Model& model,
                           MtpDrafter& drafter,
                           ThermalGuard* thermal,
@@ -239,7 +343,8 @@ Status generate_chat_turn(Qwen4Model& model,
                           bool use_mtp,
                           int draft_k,
                           const TokenSink& on_piece,
-                          GenerateStats& out_stats) {
+                          GenerateStats& out_stats,
+                          LiveServerTelemetry* live = nullptr) {
     out_stats = GenerateStats{};
 
     const std::string prompt = model.tokenizer().format_chat(messages, enable_thinking);
@@ -265,13 +370,22 @@ Status generate_chat_turn(Qwen4Model& model,
     std::vector<float> logits(static_cast<size_t>(vocab_size), 0.0f);
     std::vector<float> hidden(hc_dim, 0.0f);
 
+    const auto t_prefill_start = std::chrono::steady_clock::now();
     st = model.forward(prompt_ids.data(), static_cast<int>(prompt_ids.size()), logits.data(), hidden.data());
+    const auto t_prefill_end = std::chrono::steady_clock::now();
     if (!st.is_ok()) {
         return st;
     }
-    if (thermal != nullptr) {
-        thermal->sample();
+    if (live != nullptr) {
+        const double prefill_ms =
+            std::chrono::duration<double, std::milli>(t_prefill_end - t_prefill_start).count();
+        if (prefill_ms > 0.0) {
+            live->last_prefill_tok_s.store(
+                static_cast<double>(prompt_ids.size()) * 1000.0 / prefill_ms,
+                std::memory_order_relaxed);
+        }
     }
+    thermal_sample_safe(thermal, live);
 
     const int effective_max = std::min(max_tokens, max_ctx - static_cast<int>(prompt_ids.size()));
     if (effective_max <= 0) {
@@ -298,19 +412,48 @@ Status generate_chat_turn(Qwen4Model& model,
         return Status::ok();
     }
 
+    int decode_loop_tokens = 0;
+    auto t_decode_start = std::chrono::steady_clock::now();
+    auto publish_decode_speed = [&]() {
+        if (live == nullptr) {
+            return;
+        }
+        const auto t_now = std::chrono::steady_clock::now();
+        if (decode_loop_tokens > 0) {
+            const double decode_ms =
+                std::chrono::duration<double, std::milli>(t_now - t_decode_start).count();
+            if (decode_ms > 0.0) {
+                live->last_decode_tok_s.store(
+                    static_cast<double>(decode_loop_tokens) * 1000.0 / decode_ms,
+                    std::memory_order_relaxed);
+            }
+        } else if (out_stats.completion_tokens > 0) {
+            const double single_ms =
+                std::chrono::duration<double, std::milli>(t_now - t_prefill_end).count();
+            if (single_ms > 0.0) {
+                live->last_decode_tok_s.store(
+                    static_cast<double>(out_stats.completion_tokens) * 1000.0 / single_ms,
+                    std::memory_order_relaxed);
+            }
+        }
+    };
+
     ++out_stats.completion_tokens;
     if (on_piece) {
         if (!on_piece(model.tokenizer().decode_token(cur_tok))) {
             out_stats.finish_reason = "stop";
+            publish_decode_speed();
             return Status::ok();
         }
     }
     if (out_stats.completion_tokens >= effective_max) {
         out_stats.finish_reason = "length";
+        publish_decode_speed();
         return Status::ok();
     }
 
     std::vector<int32_t> history = prompt_ids;
+    t_decode_start = std::chrono::steady_clock::now();
 
     if (use_mtp && drafter.is_ready()) {
         int32_t last_tok = cur_tok;
@@ -333,6 +476,11 @@ Status generate_chat_turn(Qwen4Model& model,
             if (!st.is_ok()) {
                 return st;
             }
+            if (live != nullptr) {
+                const auto& ms = drafter.stats();
+                live->mtp_draft_tokens.store(ms.draft_tokens, std::memory_order_relaxed);
+                live->mtp_accepted_tokens.store(ms.accepted_tokens, std::memory_order_relaxed);
+            }
             if (step_accepted.empty()) {
                 break;
             }
@@ -350,6 +498,7 @@ Status generate_chat_turn(Qwen4Model& model,
                     break;
                 }
                 ++out_stats.completion_tokens;
+                ++decode_loop_tokens;
                 if (on_piece) {
                     if (!on_piece(model.tokenizer().decode_token(tok))) {
                         out_stats.finish_reason = "stop";
@@ -363,15 +512,14 @@ Status generate_chat_turn(Qwen4Model& model,
                     break;
                 }
             }
+            publish_decode_speed();
             if (stopped) {
                 break;
             }
 
             last_tok = step_accepted.back();
             hidden.swap(next_hidden);
-            if (thermal != nullptr) {
-                thermal->pace_if_hot();
-            }
+            thermal_pace_safe(thermal, live);
         }
     } else {
         history.push_back(cur_tok);
@@ -390,6 +538,7 @@ Status generate_chat_turn(Qwen4Model& model,
                 break;
             }
             ++out_stats.completion_tokens;
+            ++decode_loop_tokens;
             history.push_back(cur_tok);
             if (on_piece) {
                 if (!on_piece(model.tokenizer().decode_token(cur_tok))) {
@@ -397,19 +546,17 @@ Status generate_chat_turn(Qwen4Model& model,
                     break;
                 }
             }
+            publish_decode_speed();
             if (out_stats.completion_tokens >= effective_max) {
                 out_stats.finish_reason = "length";
                 break;
             }
-            if (thermal != nullptr) {
-                thermal->pace_if_hot();
-            }
+            thermal_pace_safe(thermal, live);
         }
     }
 
-    if (thermal != nullptr) {
-        thermal->sample();
-    }
+    publish_decode_speed();
+    thermal_sample_safe(thermal, live);
     return Status::ok();
 }
 
@@ -803,6 +950,8 @@ int run_server_mode(Qwen4Model& model, MtpDrafter& drafter, ThermalGuard& therma
     scfg.default_max_tokens = opts.max_tokens;
     scfg.default_enable_thinking = opts.enable_thinking;
 
+    LiveServerTelemetry live;
+
     HttpServer server(scfg, [&](const ChatCompletionRequest& req,
                                 const TokenSink& on_piece,
                                 GenerateStats& out_stats) -> Status {
@@ -817,7 +966,122 @@ int run_server_mode(Qwen4Model& model, MtpDrafter& drafter, ThermalGuard& therma
         return generate_chat_turn(
             model, drafter, &thermal, req.messages, sp, req.max_tokens,
             req.enable_thinking, opts.enable_mtp, opts.draft_k,
-            on_piece, out_stats);
+            on_piece, out_stats, &live);
+    });
+
+    server.set_stats_fn([&]() -> std::string {
+        auto finite_or_zero = [](double v) -> double {
+            return std::isfinite(v) ? v : 0.0;
+        };
+
+        std::string model_name = wide_to_narrow(
+            std::filesystem::path(model.model_path()).filename().wstring());
+        if (model_name.empty()) {
+            model_name = wide_to_narrow(
+                std::filesystem::path(narrow_to_wide(opts.model_path)).filename().wstring());
+        }
+        const std::string profile_name = opts.profile.empty() ? std::string("custom") : opts.profile;
+        const char* expert_io_str = model.expert_cache().is_mmap_mode() ? "mmap" : "direct";
+        const int ctx_val = model.kv_state().max_ctx();
+
+        ThermalTelemetry tt{};
+        {
+            std::lock_guard<std::mutex> tlock(live.thermal_mu);
+            thermal.sample();
+            tt = thermal.telemetry();
+        }
+        const int gpu_temp_c = tt.available ? tt.last_temp_c : 0;
+        const int gpu_peak_temp_c = tt.available ? tt.peak_temp_c : 0;
+        const double gpu_power_w =
+            tt.available ? finite_or_zero(static_cast<double>(tt.last_power_mw) / 1000.0) : 0.0;
+
+        size_t free_vram = 0;
+        size_t total_vram = 0;
+        double vram_used_mib = 0.0;
+        double vram_total_mib = 0.0;
+        if (cudaMemGetInfo(&free_vram, &total_vram) == cudaSuccess && total_vram >= free_vram) {
+            constexpr double kMiB = 1024.0 * 1024.0;
+            vram_used_mib = finite_or_zero(static_cast<double>(total_vram - free_vram) / kMiB);
+            vram_total_mib = finite_or_zero(static_cast<double>(total_vram) / kMiB);
+        }
+
+        const ProcessMemStats pmem = query_process_memory();
+        const double ram_ws_mib = finite_or_zero(pmem.cur_ws_mib);
+
+        const double last_decode_tok_s =
+            finite_or_zero(live.last_decode_tok_s.load(std::memory_order_relaxed));
+        const double last_prefill_tok_s =
+            finite_or_zero(live.last_prefill_tok_s.load(std::memory_order_relaxed));
+
+        const bool mtp_enabled = (opts.enable_mtp && drafter.is_ready());
+        double mtp_acceptance_pct = 0.0;
+        if (mtp_enabled) {
+            const uint64_t drafts = live.mtp_draft_tokens.load(std::memory_order_relaxed);
+            const uint64_t accepted = live.mtp_accepted_tokens.load(std::memory_order_relaxed);
+            if (drafts > 0) {
+                mtp_acceptance_pct = finite_or_zero(
+                    100.0 * static_cast<double>(accepted) / static_cast<double>(drafts));
+            }
+        }
+
+        const uint64_t t1 = model.profiler().tier_hits(1);
+        const uint64_t t2 = model.profiler().tier_hits(2);
+        const uint64_t t3 = model.profiler().tier_hits(3);
+        const uint64_t total_hits = t1 + t2 + t3;
+        const double tier_vram_pct =
+            total_hits > 0 ? finite_or_zero(100.0 * static_cast<double>(t1) / static_cast<double>(total_hits)) : 0.0;
+        const double tier_ram_pct =
+            total_hits > 0 ? finite_or_zero(100.0 * static_cast<double>(t2) / static_cast<double>(total_hits)) : 0.0;
+        const double tier_nvme_pct =
+            total_hits > 0 ? finite_or_zero(100.0 * static_cast<double>(t3) / static_cast<double>(total_hits)) : 0.0;
+
+        char num_buf[1024];
+        std::snprintf(
+            num_buf, sizeof(num_buf),
+            "\"expert_io\":%s,"
+            "\"ctx\":%d,"
+            "\"threads\":%d,"
+            "\"gpu_temp_c\":%d,"
+            "\"gpu_peak_temp_c\":%d,"
+            "\"gpu_power_w\":%.1f,"
+            "\"max_gpu_temp_c\":%d,"
+            "\"vram_used_mib\":%.1f,"
+            "\"vram_total_mib\":%.1f,"
+            "\"ram_ws_mib\":%.1f,"
+            "\"last_decode_tok_s\":%.2f,"
+            "\"last_prefill_tok_s\":%.1f,"
+            "\"mtp_enabled\":%s,"
+            "\"mtp_acceptance_pct\":%.1f,"
+            "\"tier_vram_pct\":%.1f,"
+            "\"tier_ram_pct\":%.1f,"
+            "\"tier_nvme_pct\":%.1f}",
+            json::quote_string(expert_io_str).c_str(),
+            ctx_val,
+            opts.threads,
+            gpu_temp_c,
+            gpu_peak_temp_c,
+            gpu_power_w,
+            opts.max_gpu_temp_c,
+            vram_used_mib,
+            vram_total_mib,
+            ram_ws_mib,
+            last_decode_tok_s,
+            last_prefill_tok_s,
+            mtp_enabled ? "true" : "false",
+            mtp_acceptance_pct,
+            tier_vram_pct,
+            tier_ram_pct,
+            tier_nvme_pct);
+
+        std::string out;
+        out.reserve(128 + model_name.size() + profile_name.size() + sizeof(num_buf));
+        out += "{\"model\":";
+        out += json::quote_string(model_name);
+        out += ",\"profile\":";
+        out += json::quote_string(profile_name);
+        out += ",";
+        out += num_buf;
+        return out;
     });
 
     Status st = server.start();
@@ -833,6 +1097,7 @@ int run_server_mode(Qwen4Model& model, MtpDrafter& drafter, ThermalGuard& therma
     std::printf("Endpoints:\n");
     std::printf("  GET  /health\n");
     std::printf("  GET  /v1/models\n");
+    std::printf("  GET  /v1/stats\n");
     std::printf("  POST /v1/chat/completions\n");
     std::printf("Press Ctrl+C to stop.\n");
     std::fflush(stdout);
@@ -849,6 +1114,54 @@ int run_server_mode(Qwen4Model& model, MtpDrafter& drafter, ThermalGuard& therma
 }
 
 } // namespace
+
+std::wstring resolve_model_path_with_roots(const std::wstring& requested_path,
+                                           const std::wstring& env_home,
+                                           const std::wstring& exe_dir) {
+    if (requested_path.empty()) {
+        return requested_path;
+    }
+
+    const std::filesystem::path req(requested_path);
+    if (req.is_absolute() || req.has_root_name() || req.has_root_directory()) {
+        return requested_path;
+    }
+
+    if (regular_file_exists_w(requested_path)) {
+        return requested_path;
+    }
+
+    if (!env_home.empty()) {
+        const std::filesystem::path candidate =
+            (std::filesystem::path(strip_trailing_seps(env_home)) / req).lexically_normal();
+        if (regular_file_exists_w(candidate.wstring())) {
+            return candidate.wstring();
+        }
+    }
+
+    if (!exe_dir.empty()) {
+        const std::filesystem::path base(strip_trailing_seps(exe_dir));
+        const std::filesystem::path candidates[] = {
+            (base / req).lexically_normal(),
+            (base / L".." / req).lexically_normal(),
+            (base / L".." / L".." / req).lexically_normal(),
+        };
+        for (const auto& candidate : candidates) {
+            if (regular_file_exists_w(candidate.wstring())) {
+                return candidate.wstring();
+            }
+        }
+    }
+
+    return requested_path;
+}
+
+std::wstring resolve_model_path(const std::wstring& requested_path) {
+    return resolve_model_path_with_roots(
+        requested_path,
+        get_env_var_w(L"Q4ENGINE_HOME"),
+        get_executable_dir_w());
+}
 
 void print_cli_usage(const char* argv0) {
     const char* exe = (argv0 != nullptr && *argv0 != '\0') ? argv0 : "q4engine.exe";
@@ -1158,8 +1471,9 @@ int run_cli(const CliOptions& opts) {
         return 0;
     }
 
-    const std::wstring wpath = narrow_to_wide(opts.model_path);
-    std::printf("Loading model: %s\n", opts.model_path.c_str());
+    const std::wstring wpath = resolve_model_path(narrow_to_wide(opts.model_path));
+    const std::string resolved_display = wide_to_narrow(wpath);
+    std::printf("Loading model: %s\n", resolved_display.c_str());
 
     Qwen4Model model;
     Status st = model.load(wpath, opts.ctx, opts.ram_budget_mb, opts.vram_reserve_mb,

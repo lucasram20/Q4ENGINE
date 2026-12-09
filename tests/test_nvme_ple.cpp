@@ -475,8 +475,8 @@ Q4_TEST(ple_cache_gather_dequant_dedup_lru_and_cap) {
 }
 
 Q4_TEST(ple_live_ad_iq3_s_if_present) {
-    const std::wstring model_path = L"G:\\Qwen4-35B\\models\\Qwen4-35B-A3B-Uncensored-AD-IQ3_S.gguf";
-    if (!std::filesystem::exists(model_path)) {
+    const std::wstring model_path = q4test::find_model_file(L"Qwen4-35B-A3B-Uncensored-AD-IQ3_S.gguf");
+    if (model_path.empty() || !std::filesystem::exists(model_path)) {
         std::printf("  [SKIP] Live GGUF not found\n");
         return;
     }

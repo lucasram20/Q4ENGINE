@@ -110,6 +110,7 @@ using TokenSink = std::function<bool(const std::string& piece)>;
 using GenerateFn = std::function<Status(const ChatCompletionRequest& req,
                                         const TokenSink& on_piece,
                                         GenerateStats& out_stats)>;
+using StatsFn = std::function<std::string()>;
 
 /// Native Winsock2 HTTP/1.1 server exposing OpenAI-compatible endpoints and SSE streaming.
 class HttpServer {
@@ -131,8 +132,10 @@ public:
         bool default_enable_thinking = true;
     };
 
-    HttpServer(Config cfg, GenerateFn gen_fn);
+    HttpServer(Config cfg, GenerateFn gen_fn, StatsFn stats_fn = {});
     ~HttpServer();
+
+    void set_stats_fn(StatsFn fn);
 
     HttpServer(const HttpServer&) = delete;
     HttpServer& operator=(const HttpServer&) = delete;
@@ -155,6 +158,8 @@ private:
 
     Config cfg_;
     GenerateFn gen_fn_;
+    std::mutex stats_mu_;
+    StatsFn stats_fn_;
 
     std::atomic<bool> running_{false};
     std::atomic<uint16_t> bound_port_{0};

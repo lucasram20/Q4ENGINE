@@ -710,8 +710,8 @@ Q4_TEST(vram_budget_graceful_degradation_4_0_to_2_1_gib) {
 }
 
 Q4_TEST(vram_budget_live_ad_iq3_s_if_present) {
-    const std::wstring model_path = L"G:\\Qwen4-35B\\models\\Qwen4-35B-A3B-Uncensored-AD-IQ3_S.gguf";
-    if (!std::filesystem::exists(model_path)) {
+    const std::wstring model_path = q4test::find_model_file(L"Qwen4-35B-A3B-Uncensored-AD-IQ3_S.gguf");
+    if (model_path.empty() || !std::filesystem::exists(model_path)) {
         return;
     }
 
@@ -1091,8 +1091,8 @@ Q4_TEST(expert_cache_zero_vram_and_duplicate_eids) {
 }
 
 Q4_TEST(expert_cache_live_ad_iq3_s_blk0_and_blk40_if_present) {
-    const std::wstring model_path = L"G:\\Qwen4-35B\\models\\Qwen4-35B-A3B-Uncensored-AD-IQ3_S.gguf";
-    if (!std::filesystem::exists(model_path)) {
+    const std::wstring model_path = q4test::find_model_file(L"Qwen4-35B-A3B-Uncensored-AD-IQ3_S.gguf");
+    if (model_path.empty() || !std::filesystem::exists(model_path)) {
         return;
     }
 
@@ -1225,8 +1225,8 @@ Q4_TEST(vram_budget_split_slots_and_force_lm_head_cpu) {
     Q4_EXPECT_TRUE(p_cpu.vram_hot_expert_bytes >= p_gpu.vram_hot_expert_bytes + 450ULL * kMiB);
     Q4_EXPECT_TRUE(p_cpu.vram_hot_expert_slots >= p_gpu.vram_hot_expert_slots + 300u);
 
-    const std::wstring model_path = L"G:\\Qwen4-35B\\models\\Qwen4-35B-A3B-Uncensored-AD-IQ3_S.gguf";
-    if (std::filesystem::exists(model_path)) {
+    const std::wstring model_path = q4test::find_model_file(L"Qwen4-35B-A3B-Uncensored-AD-IQ3_S.gguf");
+    if (!model_path.empty() && std::filesystem::exists(model_path)) {
         q4::GGUFReader rl;
         Q4_EXPECT_TRUE(rl.open(model_path).is_ok());
         q4::Qwen4Config cfgl;
@@ -1460,8 +1460,8 @@ Q4_TEST(expert_cache_mmap_byte_exact_non_ple_prefetch_and_vram_promote) {
     }
 
     // Live AD-IQ3_S.gguf mmap verification (strictly non-PLE, byte-exact, VRAM promotion)
-    const std::wstring model_path = L"G:\\Qwen4-35B\\models\\Qwen4-35B-A3B-Uncensored-AD-IQ3_S.gguf";
-    if (std::filesystem::exists(model_path)) {
+    const std::wstring model_path = q4test::find_model_file(L"Qwen4-35B-A3B-Uncensored-AD-IQ3_S.gguf");
+    if (!model_path.empty() && std::filesystem::exists(model_path)) {
         q4::GGUFReader rl;
         Q4_EXPECT_TRUE(rl.open(model_path).is_ok());
         q4::Qwen4Config cfgl;

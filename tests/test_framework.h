@@ -1,7 +1,16 @@
 #pragma once
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
+
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
+#include <filesystem>
 #include <functional>
 #include <string>
 #include <vector>
@@ -42,6 +51,77 @@ inline int run_all() {
     }
     std::printf("Summary: %d/%zu passed\n", passed, registry().size());
     return failures() == 0 ? 0 : 1;
+}
+
+inline std::wstring find_model_file(const std::wstring& filename) {
+    if (filename.empty()) {
+        return {};
+    }
+    namespace fs = std::filesystem;
+    std::error_code ec;
+
+    auto is_regular_model = [&](const fs::path& p) -> bool {
+        return !p.empty() && fs::exists(p, ec) && !fs::is_directory(p, ec);
+    };
+
+    const DWORD env_len = ::GetEnvironmentVariableW(L"Q4ENGINE_HOME", nullptr, 0);
+    if (env_len > 0) {
+        std::wstring env_home(env_len, L'\0');
+        const DWORD written = ::GetEnvironmentVariableW(L"Q4ENGINE_HOME", env_home.data(), env_len);
+        if (written > 0 && written < env_len) {
+            env_home.resize(written);
+            const fs::path candidate = (fs::path(env_home) / L"models" / filename).lexically_normal();
+            if (is_regular_model(candidate)) {
+                return candidate.wstring();
+            }
+        }
+    }
+
+    static constexpr const wchar_t* kRelPrefixes[] = {
+        L"models",
+        L"..\\models",
+        L"..\\..\\models",
+        L"..\\..\\..\\models",
+    };
+
+    const fs::path cwd = fs::current_path(ec);
+    if (!ec) {
+        for (const wchar_t* prefix : kRelPrefixes) {
+            const fs::path candidate = (cwd / prefix / filename).lexically_normal();
+            if (is_regular_model(candidate)) {
+                return candidate.wstring();
+            }
+        }
+    }
+
+    std::wstring exe_buf(MAX_PATH, L'\0');
+    while (true) {
+        const DWORD n = ::GetModuleFileNameW(nullptr, exe_buf.data(), static_cast<DWORD>(exe_buf.size()));
+        if (n == 0) {
+            exe_buf.clear();
+            break;
+        }
+        if (n < exe_buf.size() - 1) {
+            exe_buf.resize(n);
+            break;
+        }
+        if (exe_buf.size() >= 32768) {
+            exe_buf.clear();
+            break;
+        }
+        exe_buf.resize(exe_buf.size() * 2);
+    }
+    if (!exe_buf.empty()) {
+        const fs::path exe_dir = fs::path(exe_buf).parent_path();
+        for (const wchar_t* prefix : kRelPrefixes) {
+            const fs::path candidate = (exe_dir / prefix / filename).lexically_normal();
+            if (is_regular_model(candidate)) {
+                return candidate.wstring();
+            }
+        }
+    }
+
+    return {};
 }
 } // namespace q4test
 
