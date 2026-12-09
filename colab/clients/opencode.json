@@ -1,0 +1,25 @@
+{
+  "$schema": "https://opencode.ai/config.json",
+  "provider": {
+    "q4engine-colab": {
+      "npm": "@ai-sdk/openai-compatible",
+      "name": "Q4ENGINE Colab (Basalt G4)",
+      "options": {
+        "baseURL": "http://127.0.0.1:8080/v1",
+        "apiKey": "{env:BASALT_API_KEY}"
+      },
+      "models": {
+        "AtomicChat/Qwen4-35B-A3B-Uncensored": {
+          "name": "Qwen4-35B-A3B-Uncensored (Basalt NVFP4)",
+          "tool_call": true,
+          "reasoning": true,
+          "limit": {
+            "context": 524288,
+            "output": 65536
+          }
+        }
+      }
+    }
+  },
+  "model": "q4engine-colab/AtomicChat/Qwen4-35B-A3B-Uncensored"
+}

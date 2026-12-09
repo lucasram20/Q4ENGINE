@@ -261,3 +261,40 @@ func TestFetchStatsAndHealth(t *testing.T) {
 		t.Fatalf("expected ErrStatsUnsupported on 404, got %v", err)
 	}
 }
+
+func TestAPIKeyBearerAuthSentOnRequests(t *testing.T) {
+	var modelsAuth, chatAuth string
+	mux := http.NewServeMux()
+	mux.HandleFunc("/v1/models", func(w http.ResponseWriter, r *http.Request) {
+		modelsAuth = r.Header.Get("Authorization")
+		_, _ = w.Write([]byte(`{"object":"list","data":[{"id":"AtomicChat/Qwen4-35B-A3B-Uncensored"}]}`))
+	})
+	mux.HandleFunc("/v1/chat/completions", func(w http.ResponseWriter, r *http.Request) {
+		chatAuth = r.Header.Get("Authorization")
+		w.Header().Set("Content-Type", "text/event-stream")
+		fmt.Fprint(w, "data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"ok\"},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n")
+	})
+	srv := httptest.NewServer(mux)
+	defer srv.Close()
+
+	c := NewWithAPIKey(srv.URL, "secret-token")
+	ids, err := c.FetchModels(context.Background())
+	if err != nil {
+		t.Fatalf("FetchModels failed: %v", err)
+	}
+	if len(ids) != 1 || ids[0] != "AtomicChat/Qwen4-35B-A3B-Uncensored" {
+		t.Fatalf("unexpected model IDs: %#v", ids)
+	}
+	if modelsAuth != "Bearer secret-token" {
+		t.Fatalf("expected Bearer auth header on /v1/models, got %q", modelsAuth)
+	}
+
+	for chunk := range c.StreamChat(context.Background(), []ChatMessage{{Role: "user", Content: "hi"}}, ChatOptions{Model: ids[0]}) {
+		if chunk.Kind == Error {
+			t.Fatalf("unexpected stream error: %v", chunk.Err)
+		}
+	}
+	if chatAuth != "Bearer secret-token" {
+		t.Fatalf("expected Bearer auth header on /v1/chat/completions, got %q", chatAuth)
+	}
+}

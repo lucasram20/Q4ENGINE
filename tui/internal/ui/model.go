@@ -65,6 +65,7 @@ type Options struct {
 	Profile        string
 	ModelPath      string
 	AttachURL      string
+	APIKey         string
 	EnginePath     string
 	Host           string
 	Port           int
@@ -281,8 +282,9 @@ func NewModel(opts Options) *Model {
 		opts.Host = "127.0.0.1"
 	}
 	if opts.NewClientFn == nil {
+		apiKey := opts.APIKey
 		opts.NewClientFn = func(baseURL string) ChatBackend {
-			return client.New(baseURL)
+			return client.NewWithAPIKey(baseURL, apiKey)
 		}
 	}
 	if opts.ProcCtrl == nil && opts.StartMode != StartAttachURL {

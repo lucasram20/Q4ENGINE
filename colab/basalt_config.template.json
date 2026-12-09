@@ -1,0 +1,25 @@
+{
+  "version": 2,
+  "models": [
+    {
+      "alias": "AtomicChat/Qwen4-35B-A3B-Uncensored",
+      "model": "/content/basalt-packs/Qwen4-35B-A3B-Uncensored-NVFP4.basalt",
+      "gpu": "0",
+      "kv": "int8",
+      "max-context": 524288,
+      "ple-io": "ram",
+      "vision": "dynamic",
+      "drafter": "dflash2",
+      "spec": 8,
+      "max-running": 4
+    }
+  ],
+  "engine": {
+    "resident-experts": true,
+    "vram-reserve-mib": 1024
+  },
+  "server": {
+    "host": "127.0.0.1",
+    "port": 8080
+  }
+}

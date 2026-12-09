@@ -108,15 +108,21 @@ func (s ServerStats) HasTelemetry() bool {
 		s.TierNVMePct > 0
 }
 
-// Client talks to q4engine --server over HTTP/SSE.
+// Client talks to q4engine --server or any OpenAI-compatible endpoint (such as Basalt on Colab) over HTTP/SSE.
 type Client struct {
 	baseURL     string
+	apiKey      string
 	streamHTTP  *http.Client
 	controlHTTP *http.Client
 }
 
 // New constructs a Client targeting baseURL (e.g., "http://127.0.0.1:8080").
 func New(baseURL string) *Client {
+	return NewWithAPIKey(baseURL, "")
+}
+
+// NewWithAPIKey constructs a Client targeting baseURL and sending an optional Bearer API key.
+func NewWithAPIKey(baseURL, apiKey string) *Client {
 	trimmed := strings.TrimRight(strings.TrimSpace(baseURL), "/")
 	if trimmed != "" && !strings.HasPrefix(trimmed, "http://") && !strings.HasPrefix(trimmed, "https://") {
 		trimmed = "http://" + trimmed
@@ -135,6 +141,7 @@ func New(baseURL string) *Client {
 
 	return &Client{
 		baseURL: trimmed,
+		apiKey:  strings.TrimSpace(apiKey),
 		streamHTTP: &http.Client{
 			Transport: streamTransport,
 		},
@@ -142,6 +149,12 @@ func New(baseURL string) *Client {
 			Timeout:   4 * time.Second,
 			Transport: controlTransport,
 		},
+	}
+}
+
+func (c *Client) applyAuth(req *http.Request) {
+	if c.apiKey != "" {
+		req.Header.Set("Authorization", "Bearer "+c.apiKey)
 	}
 }
 
@@ -157,6 +170,7 @@ func (c *Client) Health(ctx context.Context) (HealthResponse, error) {
 	if err != nil {
 		return out, fmt.Errorf("create health request: %w", err)
 	}
+	c.applyAuth(req)
 	resp, err := c.controlHTTP.Do(req)
 	if err != nil {
 		return out, err
@@ -184,6 +198,7 @@ func (c *Client) FetchModels(ctx context.Context) ([]string, error) {
 	if err != nil {
 		return nil, fmt.Errorf("create models request: %w", err)
 	}
+	c.applyAuth(req)
 	resp, err := c.controlHTTP.Do(req)
 	if err != nil {
 		return nil, err
@@ -220,6 +235,7 @@ func (c *Client) FetchStats(ctx context.Context) (ServerStats, error) {
 	if err != nil {
 		return out, fmt.Errorf("create stats request: %w", err)
 	}
+	c.applyAuth(req)
 	resp, err := c.controlHTTP.Do(req)
 	if err != nil {
 		return out, err
@@ -326,6 +342,7 @@ func (c *Client) StreamChat(ctx context.Context, messages []ChatMessage, opts Ch
 		}
 		req.Header.Set("Content-Type", "application/json")
 		req.Header.Set("Accept", "text/event-stream")
+		c.applyAuth(req)
 
 		resp, err := c.streamHTTP.Do(req)
 		if err != nil {

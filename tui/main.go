@@ -83,7 +83,8 @@ Usage:
   q4                                      Launch Profile Picker TUI
   q4 --profile <name> [options]           Auto-start server and open Chat TUI
   q4 -m <model.gguf> [options]            Auto-start custom GGUF and open Chat TUI
-  q4 --url <http://127.0.0.1:8080>        Attach Chat TUI to a running server
+  q4 --url <http://127.0.0.1:8080>        Attach Chat TUI to a running local/Colab server
+  q4 --url <url> --api-key <key>          Attach to an authenticated server (e.g., Basalt on Colab)
   q4 bench [512,128] [engine flags...]    Run q4engine --bench directly
   q4 serve [--profile ...] [engine flags] Run q4engine --server directly
   q4 setup [--skip-build] [--rebuild]     Configure PATH, Q4ENGINE_HOME, and binaries
@@ -92,7 +93,8 @@ Usage:
 TUI Launch Options:
   --profile <name>        fast-2bit (2bit, fast) | quality-3bit (3bit, quality)
   -m, --model <path>      Path to a custom qwen4exp GGUF file
-  --url <base-url>        Attach to an already-running q4engine --server
+  --url <base-url>        Attach to an already-running q4engine or Basalt server
+  --api-key <token>       Bearer API key for remote servers (or set Q4_API_KEY env var)
   --engine <path>         Explicit path to q4engine.exe
   --host <ip>             Bind host for spawned server (default: 127.0.0.1)
   --port <int>            Bind port for spawned server (default: auto ephemeral)
@@ -121,6 +123,7 @@ func parseTUIFlags(args []string) (opts ui.Options, exit bool, code int) {
 		Host:           "127.0.0.1",
 		MaxGPUTemp:     78,
 		EnableThinking: true,
+		APIKey:         strings.TrimSpace(os.Getenv("Q4_API_KEY")),
 	}
 
 	var hasProfile, hasModel, hasURL bool
@@ -177,6 +180,12 @@ func parseTUIFlags(args []string) (opts ui.Options, exit bool, code int) {
 			}
 			opts.AttachURL = v
 			hasURL = true
+		case "--api-key":
+			v, ok := needVal()
+			if !ok {
+				return opts, true, 2
+			}
+			opts.APIKey = strings.TrimSpace(v)
 		case "--engine":
 			v, ok := needVal()
 			if !ok {
