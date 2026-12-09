@@ -27,9 +27,25 @@ void moe_router_top8(const float* d_h,
                      int top_k,
                      cudaStream_t s);
 
-/// Computes shared expert output:
+/// Computes shared expert output with independent quantization types for gate, up, and down:
 /// d_out = sigmoid(dot(d_gate_inp_shexp, h)) * (d_down @ (silu(d_gate @ h) * (d_up @ h))).
 /// Writes result into d_out; d_scratch_ff must hold at least 2 * min(n_tokens, 64) * ff_sh floats.
+void moe_shared_expert(const float* d_h,
+                       const float* d_gate_inp_shexp,
+                       GGMLType t_gate,
+                       const void* d_gate,
+                       GGMLType t_up,
+                       const void* d_up,
+                       GGMLType t_down,
+                       const void* d_down,
+                       float* d_out,
+                       float* d_scratch_ff,
+                       int n_tokens,
+                       int D,
+                       int ff_sh,
+                       cudaStream_t s);
+
+/// Single-type shared expert overload forwarding to the 3-type moe_shared_expert overload.
 void moe_shared_expert(const float* d_h,
                        const float* d_gate_inp_shexp,
                        GGMLType t_sh,

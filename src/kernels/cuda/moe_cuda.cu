@@ -272,9 +272,11 @@ void moe_router_top8(const float* d_h,
 
 void moe_shared_expert(const float* d_h,
                        const float* d_gate_inp_shexp,
-                       GGMLType t_sh,
+                       GGMLType t_gate,
                        const void* d_gate,
+                       GGMLType t_up,
                        const void* d_up,
+                       GGMLType t_down,
                        const void* d_down,
                        float* d_out,
                        float* d_scratch_ff,
@@ -297,17 +299,37 @@ void moe_shared_expert(const float* d_h,
         const float* d_h_chunk = d_h + static_cast<size_t>(t0) * static_cast<size_t>(D);
         float* d_out_chunk = d_out + static_cast<size_t>(t0) * static_cast<size_t>(D);
 
-        gemv(t_sh, d_gate, ff_sh, D, d_h_chunk, d_gate_buf, nt, s);
-        gemv(t_sh, d_up, ff_sh, D, d_h_chunk, d_up_buf, nt, s);
+        gemv(t_gate, d_gate, ff_sh, D, d_h_chunk, d_gate_buf, nt, s);
+        gemv(t_up, d_up, ff_sh, D, d_h_chunk, d_up_buf, nt, s);
 
         const int total_ff = nt * ff_sh;
         const unsigned int grid_ff = static_cast<unsigned int>((total_ff + 255) / 256);
         moe_detail::swiglu_inplace_kernel<<<grid_ff, 256u, 0, s>>>(d_gate_buf, d_up_buf, total_ff);
 
-        gemv(t_sh, d_down, D, ff_sh, d_gate_buf, d_out_chunk, nt, s);
+        gemv(t_down, d_down, D, ff_sh, d_gate_buf, d_out_chunk, nt, s);
         moe_detail::shexp_sigmoid_scale_kernel<<<static_cast<unsigned int>(nt), 256u, 0, s>>>(
             d_h_chunk, d_gate_inp_shexp, d_out_chunk, D);
     }
+}
+
+void moe_shared_expert(const float* d_h,
+                       const float* d_gate_inp_shexp,
+                       GGMLType t_sh,
+                       const void* d_gate,
+                       const void* d_up,
+                       const void* d_down,
+                       float* d_out,
+                       float* d_scratch_ff,
+                       int n_tokens,
+                       int D,
+                       int ff_sh,
+                       cudaStream_t s) {
+    moe_shared_expert(d_h, d_gate_inp_shexp,
+                      t_sh, d_gate,
+                      t_sh, d_up,
+                      t_sh, d_down,
+                      d_out, d_scratch_ff,
+                      n_tokens, D, ff_sh, s);
 }
 
 void moe_vram_experts_add(const float* d_h,

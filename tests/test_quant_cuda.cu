@@ -141,6 +141,59 @@ std::vector<uint8_t> make_random_matrix(q4::GGMLType type, int rows, int cols, u
                 }
                 break;
             }
+            case q4::GGMLType::Q5_K: {
+                const int nb = cols / 256;
+                auto* b = reinterpret_cast<q4::BlockQ5_K*>(row);
+                for (int i = 0; i < nb; ++i) {
+                    b[i].d = fp32_to_fp16_round(rng.next_uniform(0.0005f, 0.002f) * scale);
+                    b[i].dmin = fp32_to_fp16_round(rng.next_uniform(0.0005f, 0.002f) * scale);
+                    fill_random_bytes(rng, b[i].scales, sizeof(b[i].scales));
+                    fill_random_bytes(rng, b[i].qh, sizeof(b[i].qh));
+                    fill_random_bytes(rng, b[i].qs, sizeof(b[i].qs));
+                }
+                break;
+            }
+            case q4::GGMLType::Q6_K: {
+                const int nb = cols / 256;
+                auto* b = reinterpret_cast<q4::BlockQ6_K*>(row);
+                for (int i = 0; i < nb; ++i) {
+                    b[i].d = fp32_to_fp16_round(rng.next_uniform(0.0001f, 0.0005f) * scale);
+                    fill_random_bytes(rng, b[i].ql, sizeof(b[i].ql));
+                    fill_random_bytes(rng, b[i].qh, sizeof(b[i].qh));
+                    fill_random_bytes(rng, reinterpret_cast<uint8_t*>(b[i].scales), sizeof(b[i].scales));
+                }
+                break;
+            }
+            case q4::GGMLType::IQ2_XS: {
+                const int nb = cols / 256;
+                auto* b = reinterpret_cast<q4::BlockIQ2_XS*>(row);
+                for (int i = 0; i < nb; ++i) {
+                    b[i].d = fp32_to_fp16_round(rng.next_uniform(0.0005f, 0.002f) * scale);
+                    fill_random_bytes(rng, reinterpret_cast<uint8_t*>(b[i].qs), sizeof(b[i].qs));
+                    fill_random_bytes(rng, b[i].scales, sizeof(b[i].scales));
+                }
+                break;
+            }
+            case q4::GGMLType::IQ2_S: {
+                const int nb = cols / 256;
+                auto* b = reinterpret_cast<q4::BlockIQ2_S*>(row);
+                for (int i = 0; i < nb; ++i) {
+                    b[i].d = fp32_to_fp16_round(rng.next_uniform(0.0005f, 0.002f) * scale);
+                    fill_random_bytes(rng, b[i].qs, sizeof(b[i].qs));
+                    fill_random_bytes(rng, b[i].qh, sizeof(b[i].qh));
+                    fill_random_bytes(rng, b[i].scales, sizeof(b[i].scales));
+                }
+                break;
+            }
+            case q4::GGMLType::IQ3_XXS: {
+                const int nb = cols / 256;
+                auto* b = reinterpret_cast<q4::BlockIQ3_XXS*>(row);
+                for (int i = 0; i < nb; ++i) {
+                    b[i].d = fp32_to_fp16_round(rng.next_uniform(0.0005f, 0.002f) * scale);
+                    fill_random_bytes(rng, b[i].qs, sizeof(b[i].qs));
+                }
+                break;
+            }
             case q4::GGMLType::IQ3_S: {
                 const int nb = cols / 256;
                 auto* b = reinterpret_cast<q4::BlockIQ3_S*>(row);
@@ -185,9 +238,14 @@ const char* type_name(q4::GGMLType t) {
         case q4::GGMLType::BF16: return "BF16";
         case q4::GGMLType::Q4_0: return "Q4_0";
         case q4::GGMLType::Q8_0: return "Q8_0";
-        case q4::GGMLType::Q4_K: return "Q4_K";
-        case q4::GGMLType::IQ3_S: return "IQ3_S";
-        case q4::GGMLType::IQ4_XS: return "IQ4_XS";
+        case q4::GGMLType::Q4_K:    return "Q4_K";
+        case q4::GGMLType::Q5_K:    return "Q5_K";
+        case q4::GGMLType::Q6_K:    return "Q6_K";
+        case q4::GGMLType::IQ2_XS:  return "IQ2_XS";
+        case q4::GGMLType::IQ2_S:   return "IQ2_S";
+        case q4::GGMLType::IQ3_XXS: return "IQ3_XXS";
+        case q4::GGMLType::IQ3_S:   return "IQ3_S";
+        case q4::GGMLType::IQ4_XS:  return "IQ4_XS";
         default: return "UNKNOWN";
     }
 }
@@ -199,6 +257,11 @@ constexpr q4::GGMLType kAllTypes[] = {
     q4::GGMLType::Q4_0,
     q4::GGMLType::Q8_0,
     q4::GGMLType::Q4_K,
+    q4::GGMLType::Q5_K,
+    q4::GGMLType::Q6_K,
+    q4::GGMLType::IQ2_XS,
+    q4::GGMLType::IQ2_S,
+    q4::GGMLType::IQ3_XXS,
     q4::GGMLType::IQ3_S,
     q4::GGMLType::IQ4_XS,
 };
@@ -308,6 +371,51 @@ void run_matrix_suite(q4::GGMLType t, int rows, int cols, int n_tokens, float ad
     Q4_EXPECT_EQ(cudaFree(d_y), cudaSuccess);
 }
 
+void run_two_byte_aligned_suite(q4::GGMLType t, int rows, int cols, int n_tokens,
+                                q4::cuda::CudaContext& ctx, uint64_t seed) {
+    const auto W = make_random_matrix(t, rows, cols, seed);
+    const auto x = make_random_vec(n_tokens * cols, seed + 17ULL);
+    const size_t rb = q4::row_bytes(t, cols);
+    const size_t w_bytes = static_cast<size_t>(rows) * rb;
+    const size_t x_bytes = static_cast<size_t>(n_tokens) * static_cast<size_t>(cols) * sizeof(float);
+    const size_t y_bytes = static_cast<size_t>(n_tokens) * static_cast<size_t>(rows) * sizeof(float);
+
+    std::vector<float> ref(static_cast<size_t>(n_tokens) * static_cast<size_t>(rows), 0.0f);
+    for (int tok = 0; tok < n_tokens; ++tok) {
+        const float* x_tok = x.data() + static_cast<size_t>(tok) * static_cast<size_t>(cols);
+        for (int r = 0; r < rows; ++r) {
+            ref[static_cast<size_t>(tok) * static_cast<size_t>(rows) + static_cast<size_t>(r)] =
+                q4::cpu::dot_row_scalar(t, W.data() + static_cast<size_t>(r) * rb, x_tok, cols);
+        }
+    }
+
+    uint8_t* d_W_raw = nullptr;
+    float* d_x = nullptr;
+    float* d_y = nullptr;
+    Q4_EXPECT_EQ(cudaMalloc(&d_W_raw, w_bytes + 2u), cudaSuccess);
+    Q4_EXPECT_EQ(cudaMalloc(&d_x, x_bytes), cudaSuccess);
+    Q4_EXPECT_EQ(cudaMalloc(&d_y, y_bytes), cudaSuccess);
+
+    void* d_W = d_W_raw + 2; // Deliberately 2-byte aligned (addr % 4 == 2).
+    Q4_EXPECT_EQ(cudaMemcpyAsync(d_W, W.data(), w_bytes, cudaMemcpyHostToDevice, ctx.compute_stream), cudaSuccess);
+    Q4_EXPECT_EQ(cudaMemcpyAsync(d_x, x.data(), x_bytes, cudaMemcpyHostToDevice, ctx.compute_stream), cudaSuccess);
+
+    q4::cuda::gemv(t, d_W, rows, cols, d_x, d_y, n_tokens, ctx.compute_stream);
+    Q4_EXPECT_EQ(cudaGetLastError(), cudaSuccess);
+
+    std::vector<float> got(static_cast<size_t>(n_tokens) * static_cast<size_t>(rows), 0.0f);
+    Q4_EXPECT_EQ(cudaMemcpyAsync(got.data(), d_y, y_bytes, cudaMemcpyDeviceToHost, ctx.compute_stream), cudaSuccess);
+    Q4_EXPECT_EQ(cudaStreamSynchronize(ctx.compute_stream), cudaSuccess);
+
+    char label[128];
+    std::snprintf(label, sizeof(label), "gemv_2byte_align %s (%d x %d) n=%d", type_name(t), rows, cols, n_tokens);
+    verify_parity(got, ref, rows, n_tokens, 1e-3f, 0.99999, label);
+
+    Q4_EXPECT_EQ(cudaFree(d_W_raw), cudaSuccess);
+    Q4_EXPECT_EQ(cudaFree(d_x), cudaSuccess);
+    Q4_EXPECT_EQ(cudaFree(d_y), cudaSuccess);
+}
+
 } // namespace
 
 Q4_TEST(cuda_utils_check_and_context_lifecycle) {
@@ -367,7 +475,7 @@ Q4_TEST(init_device_tables_idempotent) {
     Q4_EXPECT_TRUE(q4::cuda::init_device_tables().is_ok());
 }
 
-Q4_TEST(gemv_and_add_all_8_types_512x2048_and_2048x512) {
+Q4_TEST(gemv_and_add_all_13_types_512x2048_and_2048x512) {
     Q4_EXPECT_TRUE(q4::cuda::init_device_tables().is_ok());
     q4::cuda::CudaContext ctx;
     Q4_EXPECT_TRUE(ctx.init(1024ULL * 1024ULL).is_ok());
@@ -400,8 +508,15 @@ Q4_TEST(gemv_decode_2_to_4_and_chunked_prefill_to_64_and_edge_shapes) {
     run_matrix_suite(q4::GGMLType::IQ4_XS, 67, 512, 13, 0.5f, ctx, 42001ULL);
     run_matrix_suite(q4::GGMLType::Q4_K, 65, 512, 32, -0.25f, ctx, 43001ULL);
     run_matrix_suite(q4::GGMLType::Q8_0, 65, 512, 64, 0.8f, ctx, 44001ULL);
+    run_matrix_suite(q4::GGMLType::Q5_K, 67, 512, 3, -0.75f, ctx, 44101ULL);
+    run_matrix_suite(q4::GGMLType::Q6_K, 67, 512, 13, 0.65f, ctx, 44201ULL);
+    run_matrix_suite(q4::GGMLType::IQ2_XS, 67, 512, 64, -0.5f, ctx, 44301ULL);
+    run_matrix_suite(q4::GGMLType::IQ2_S, 65, 512, 4, 0.9f, ctx, 44401ULL);
+    run_matrix_suite(q4::GGMLType::IQ3_XXS, 69, 512, 17, -1.1f, ctx, 44501ULL);
 
-    // Smaller valid block-aligned column sizes (non-multiple of 256 for F32/F16/BF16/Q4_0/Q8_0).
+    // Smaller valid block-aligned column sizes (non-multiple of 256 for F32/F16/BF16/Q4_0/Q8_0),
+    // and cols=256 (nb=1) to exercise 2-byte aligned odd-row strides (Q6_K=210B, IQ2_XS=74B,
+    // IQ3_XXS=98B, IQ2_S=82B).
     run_matrix_suite(q4::GGMLType::F32, 17, 37, 5, 1.0f, ctx, 45001ULL);
     run_matrix_suite(q4::GGMLType::F16, 17, 37, 5, 1.0f, ctx, 45101ULL);
     run_matrix_suite(q4::GGMLType::BF16, 17, 37, 5, 1.0f, ctx, 45201ULL);
@@ -409,9 +524,22 @@ Q4_TEST(gemv_decode_2_to_4_and_chunked_prefill_to_64_and_edge_shapes) {
     run_matrix_suite(q4::GGMLType::Q4_0, 19, 128, 4, 0.6f, ctx, 45301ULL);
     run_matrix_suite(q4::GGMLType::Q8_0, 19, 32, 4, 0.6f, ctx, 45401ULL);
     run_matrix_suite(q4::GGMLType::Q4_K, 17, 256, 3, 1.0f, ctx, 45501ULL);
+    run_matrix_suite(q4::GGMLType::Q5_K, 17, 256, 3, 1.0f, ctx, 45551ULL);
+    run_matrix_suite(q4::GGMLType::Q6_K, 17, 256, 3, 1.0f, ctx, 45581ULL);
+    run_matrix_suite(q4::GGMLType::IQ2_XS, 17, 256, 3, 1.0f, ctx, 45591ULL);
+    run_matrix_suite(q4::GGMLType::IQ2_S, 17, 256, 3, 1.0f, ctx, 45595ULL);
+    run_matrix_suite(q4::GGMLType::IQ3_XXS, 17, 256, 3, 1.0f, ctx, 45599ULL);
     run_matrix_suite(q4::GGMLType::IQ3_S, 17, 256, 3, 1.0f, ctx, 45601ULL);
     run_matrix_suite(q4::GGMLType::IQ4_XS, 17, 256, 3, 1.0f, ctx, 45701ULL);
     run_matrix_suite(q4::GGMLType::IQ3_S, 1, 256, 1, 1.0f, ctx, 45801ULL);
+    run_matrix_suite(q4::GGMLType::IQ2_XS, 1, 256, 1, 1.0f, ctx, 45851ULL);
+
+    // Explicitly 2-byte aligned base + odd-row strides for all 2-mod-4 byte row types.
+    run_two_byte_aligned_suite(q4::GGMLType::Q6_K, 17, 256, 5, ctx, 46001ULL);
+    run_two_byte_aligned_suite(q4::GGMLType::IQ2_XS, 17, 256, 5, ctx, 46101ULL);
+    run_two_byte_aligned_suite(q4::GGMLType::IQ2_S, 17, 256, 5, ctx, 46201ULL);
+    run_two_byte_aligned_suite(q4::GGMLType::IQ3_XXS, 17, 256, 5, ctx, 46301ULL);
+    run_two_byte_aligned_suite(q4::GGMLType::IQ3_S, 17, 256, 5, ctx, 46401ULL);
 
     // Zero/null edge cases must be safe no-ops.
     float* d_dummy = nullptr;
