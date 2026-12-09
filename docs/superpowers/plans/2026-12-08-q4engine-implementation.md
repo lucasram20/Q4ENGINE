@@ -12,10 +12,10 @@
 
 ## Global Constraints
 
-- **Target Hardware:** NVIDIA RTX 3050 Ti Laptop (4,096 MiB VRAM, `sm_86`), Intel i7-11800H (8C/16T, AVX-512F + AVX2), 16 GB DDR4-3200, XG7000 2 TB PCIe Gen4 NVMe (`G:`).
+- **Target Hardware:** NVIDIA RTX 3050 Ti Laptop (4,096 MiB VRAM, `sm_86`), Intel i7-11800H (8C/16T, AVX-512F + AVX2), 16 GB DDR4-3200, PCIe Gen4 NVMe SSD.
 - **Build Environment:** Windows 11 x64, PowerShell 5.1, Visual Studio 17 2022 (`cmake -B build -G "Visual Studio 17 2022" -A x64`), CUDA 13.3.
 - **Zero Heavy Runtime Dependencies:** No PyTorch, no `llama.cpp`/`ggml` linkage, no Boost; standard C++20 + CUDA Runtime (`cudart`) + Win32 (`kernel32`, `ws2_32`).
-- **Direct GGUF v3 Support:** Reads `G:\Qwen4-35B\models\Qwen4-35B-A3B-Uncensored-AD-IQ3_S.gguf` directly with zero repack step.
+- **Direct GGUF v3 Support:** Reads `models\Qwen4-35B-A3B-Uncensored-AD-IQ3_S.gguf` directly with zero repack step.
 - **Exact Verified Block Sizes:** `F32` (4B/1), `BF16` (2B/1), `F16` (2B/1), `Q4_0` (18B/32), `Q8_0` (34B/32), `Q4_K` (144B/256), `IQ3_S` (110B/256), `IQ4_XS` (136B/256).
 - **Hard Memory Guardrails:** Never map/load the 11.52 GB `per_layer_token_embd.weight` into RAM or VRAM; never pin >256 MiB host memory via `cudaHostAlloc`; always reserve `>=256 MiB` free VRAM for Windows WDDM and `>=2048 MiB` free RAM for OS stability.
 - **v1 Scope:** Text-only (no `mmproj` vision tower), interactive CLI chat, `--bench` profiler, OpenAI-compatible local HTTP SSE server (`127.0.0.1:8080`, `/v1/chat/completions`, `/v1/models`, `/health`).
@@ -25,7 +25,7 @@
 ## File Structure
 
 ```
-G:\Qwen4-35B\
+Q4ENGINE/
 ├── CMakeLists.txt
 ├── src/
 │   ├── core/
@@ -557,7 +557,7 @@ git commit -m "feat: add low-latency spin-park thread pool and tier profiler"
 
 - [ ] **Step 1: Write failing `tests/test_gguf.cpp`**
 
-Tests both a synthetic in-memory/temp GGUF v3 file (valid + truncated error cases) AND (when `G:\Qwen4-35B\models\Qwen4-35B-A3B-Uncensored-AD-IQ3_S.gguf` exists on disk) validates all 912 tensors, `ple_layer == 1`, `per_layer_token_embd.weight` size == `11520258048`, and `blk.40` MTP presence!
+Tests both a synthetic in-memory/temp GGUF v3 file (valid + truncated error cases) AND (when `models\Qwen4-35B-A3B-Uncensored-AD-IQ3_S.gguf` exists on disk) validates all 912 tensors, `ple_layer == 1`, `per_layer_token_embd.weight` size == `11520258048`, and `blk.40` MTP presence!
 ```cpp
 #include "test_framework.h"
 #include "gguf/gguf_reader.h"
@@ -575,7 +575,7 @@ Q4_TEST(reject_invalid_magic) {
 }
 
 Q4_TEST(parse_live_ad_iq3_s_if_present) {
-    const std::wstring p = L"G:\\Qwen4-35B\\models\\Qwen4-35B-A3B-Uncensored-AD-IQ3_S.gguf";
+    const std::wstring p = L"models\\Qwen4-35B-A3B-Uncensored-AD-IQ3_S.gguf";
     if (!std::filesystem::exists(p)) return;
     q4::GGUFReader r;
     auto st = r.open(p);
@@ -1099,7 +1099,7 @@ git commit -m "feat: add concurrent GPU/CPU 3-tier MoE router and SwiGLU dispatc
 
 - [ ] **Step 1: Write failing `tests/test_forward_parity.cpp`**
 
-When `G:\Qwen4-35B\models\Qwen4-35B-A3B-Uncensored-AD-IQ3_S.gguf` is present:
+When `models\Qwen4-35B-A3B-Uncensored-AD-IQ3_S.gguf` is present:
 1. Loads the live 31.09 GB model with `max_ctx = 4096`.
 2. Verifies `cudaMemGetInfo` confirms peak VRAM used `<= 3.85 GiB` (zero OOM!).
 3. Runs `forward()` on `"The capital of France is"` and verifies:
@@ -1249,7 +1249,7 @@ Run:
 ```powershell
 cmake --build build --config Release
 ctest --test-dir build -C Release --output-on-failure
-.\build\Release\q4engine.exe -m G:\Qwen4-35B\models\Qwen4-35B-A3B-Uncensored-AD-IQ3_S.gguf --bench 512,128
+.\build\Release\q4engine.exe -m models\Qwen4-35B-A3B-Uncensored-AD-IQ3_S.gguf --bench 512,128
 ```
 Expected:
 - All `ctest` unit & parity tests PASS.

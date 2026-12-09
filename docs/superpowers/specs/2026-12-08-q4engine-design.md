@@ -2,8 +2,8 @@
 
 **Date:** 2026-12-08
 **Status:** Design Specification (Approved Approach 1: 3-Tier Hybrid CUDA + AVX-512 + Direct NVMe)
-**Target Workspace:** `G:\Qwen4-35B`
-**Primary Model:** `G:\Qwen4-35B\models\Qwen4-35B-A3B-Uncensored-AD-IQ3_S.gguf` (31.09 GB, `AtomicChat/Qwen4-35B-A3B-Uncensored-GGUF`, scale 1.8)
+**Target Workspace:** `<repo-root>`
+**Primary Model:** `models\Qwen4-35B-A3B-Uncensored-AD-IQ3_S.gguf` (31.09 GB, `AtomicChat/Qwen4-35B-A3B-Uncensored-GGUF`, scale 1.8)
 
 ---
 
@@ -15,7 +15,7 @@ Build **`q4engine`**, a standalone, zero-dependency C++20 / CUDA / AVX-512 infer
 - **GPU:** NVIDIA GeForce RTX 3050 Ti Laptop GPU — 4,096 MiB VRAM (Ampere `sm_86`, WDDM driver 621.24, CUDA Toolkit 13.3). Realistic free VRAM budget: ~2.9–3.5 GiB depending on desktop apps.
 - **CPU:** Intel Core i7-11800H — 8 physical cores / 16 logical threads, **AVX2 + AVX-512F** verified active, ~35–42 GB/s DDR4-3200 dual-channel bandwidth.
 - **System RAM:** 16 GB DDR4-3200 (~9–11 GB realistic working budget after Windows 11).
-- **Storage:** XG7000 2 TB PCIe Gen4 NVMe SSD (`G:`, ~7 GB/s sequential read, 1.14 TB free).
+- **Storage:** XG7000 2 TB PCIe Gen4 NVMe SSD (~7 GB/s sequential read).
 - **Build Toolchain:** Visual Studio 2022 Community (MSVC C++20), CUDA 13.3 (`nvcc`), CMake.
 
 ### Global Engineering Constraints
@@ -66,7 +66,7 @@ Measured directly from the live GGUF v3 header (`912` tensors, `66` KV metadata 
 ## 3. System Architecture & Module Decomposition
 
 ```
-G:\Qwen4-35B\
+Q4ENGINE/
 ├── CMakeLists.txt
 ├── docs/superpowers/
 │   ├── specs/2026-12-08-q4engine-design.md

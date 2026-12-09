@@ -4,12 +4,13 @@
   <a href="https://github.com/lucasram20/Q4ENGINE"><img src="https://img.shields.io/badge/GitHub-lucasram20%2FQ4ENGINE-181717?style=for-the-badge&logo=github" alt="GitHub Repo"></a>
   <a href="https://github.com/lucasram20/Q4ENGINE/actions/workflows/ci.yml"><img src="https://github.com/lucasram20/Q4ENGINE/actions/workflows/ci.yml/badge.svg" alt="CI"></a>
   <a href="https://huggingface.co/AtomicChat/Qwen4-35B-A3B-Uncensored-GGUF"><img src="https://img.shields.io/badge/🤗%20Hugging%20Face-AD--IQ3__S%20%7C%20AD--IQ2__XS-FFD21E?style=for-the-badge" alt="Hugging Face Models"></a>
-  <img src="https://img.shields.io/badge/v1.2-15%2F15%20ctest%20%7C%203--Bit%20%26%202--Bit-2EA44F?style=for-the-badge" alt="v1.2 Verified">
+  <img src="https://img.shields.io/badge/v1.3-15%2F15%20ctest%20%2B%20Go%20TUI-2EA44F?style=for-the-badge" alt="v1.3 Verified">
   <a href="LICENSE"><img src="https://img.shields.io/badge/License-Apache--2.0-0969DA?style=for-the-badge&logo=apache&logoColor=white" alt="License: Apache-2.0"></a>
 </p>
 
 <p align="left">
   <img src="https://img.shields.io/badge/C%2B%2B-20-00599C?style=flat-square&logo=cplusplus&logoColor=white" alt="C++20">
+  <img src="https://img.shields.io/badge/Go-1.27%20Charm%20TUI-00ADD8?style=flat-square&logo=go&logoColor=white" alt="Go Charm TUI">
   <img src="https://img.shields.io/badge/CUDA-13%2B%20(sm__86)-76B900?style=flat-square&logo=nvidia&logoColor=white" alt="CUDA 13+">
   <img src="https://img.shields.io/badge/CPU-AVX--512F%20%2F%20VNNI%20%2F%20AVX2-0071C5?style=flat-square&logo=intel&logoColor=white" alt="AVX-512">
   <img src="https://img.shields.io/badge/Platform-Windows%2010%2F11%20x64-0078D6?style=flat-square&logo=windows&logoColor=white" alt="Windows x64">
@@ -21,6 +22,7 @@
 - **Broad NVIDIA GPU & Multi-VRAM Scaling:** `q4engine` supports **NVIDIA RTX 30, 40, and 50 series GPUs** (plus GTX 16-series / Turing) across varying VRAM sizes (**4 GB, 6 GB, 8 GB, 12 GB, 16 GB, 24 GB+**), automatically scaling Tier-1 VRAM hot-expert caching to whatever VRAM is available — while being specifically engineered and optimized for lower-end **4 GB–8 GB GPUs** (RTX 3050 / 3050 Ti / GTX 1650 class).
 - **High-VRAM & Custom Quantization Support:** On high-end NVIDIA RTX GPUs with large VRAM (**12 GB–32 GB+**), users can also bring or build their own higher-bit or custom `qwen4exp` GGUF quantizations (passed via `-m <path>`) using any of the **13 supported GGML types**: `F32`, `F16`, `BF16`, `Q4_0`, `Q8_0`, `Q4_K`, `Q5_K`, `Q6_K`, `IQ2_XS`, `IQ2_S`, `IQ3_XXS`, `IQ3_S`, and `IQ4_XS`.
 - **Zero External Framework Dependencies:** No PyTorch, no `llama.cpp`/`ggml` linkage, and no Boost — only standard C++20, CUDA Runtime (`cudart`), runtime-loaded NVML (`nvml.dll` via `LoadLibraryA` for GPU thermal guard, gracefully skipped when unavailable), and Win32 APIs (`CreateFileW` overlapped unbuffered I/O, Winsock2, PSAPI).
+- **Global CLI & Charm Bracelet Terminal UI (`q4`):** Run `.\scripts\install.ps1` once to install `q4.exe` and `q4engine.exe` into `bin\`, configure `Q4ENGINE_HOME` + User `PATH`, and launch the Charm Bracelet Go TUI (`q4`) or `q4engine` from any directory.
 
 ---
 
@@ -90,6 +92,7 @@ Measured directly with `q4engine.exe` on **NVIDIA GeForce RTX 3050 Ti Laptop (4,
 - **Compiler:** Visual Studio 2022 (MSVC C++20 toolset)
 - **GPU Toolchain:** NVIDIA CUDA Toolkit 13+ (tested on CUDA 13.3)
 - **Build Tool:** CMake 3.24+
+- **Go TUI Toolchain (for `q4.exe`):** Go 1.27+ (`tui/go.mod`)
 - **Model Weights:** Hugging Face CLI (`hf`)
 
 ### 1. Clone the Repository
@@ -132,10 +135,82 @@ cmake -B build -G "Visual Studio 17 2022" -A x64 -DCMAKE_CUDA_ARCHITECTURES=86
 cmake --build build --config Release
 ```
 
-### 4. Run the Full Test Suite (15/15)
+### 4. Run the Full Test Suite (15/15 C++ & 15/15 Go TUI)
 ```powershell
+# C++20 / CUDA test suite
 ctest --test-dir build -C Release --output-on-failure
+
+# Charm Bracelet Go TUI vet, tests & build
+cd tui
+go vet ./...
+go test -v ./...
+cd ..
 ```
+
+### 5. Global Install (`PATH` + `Q4ENGINE_HOME` + `q4` TUI)
+Run the portable installer script once from the repository root (`PowerShell 5.1` and `pwsh` compatible):
+```powershell
+.\scripts\install.ps1
+```
+What `scripts\install.ps1` does dynamically (with zero hardcoded drive paths):
+- Compiles `build\Release\q4engine.exe` if missing (or forces rebuild with `-Rebuild`) and compiles `tui/` into `bin\q4.exe`.
+- Copies `build\Release\q4engine.exe` to `bin\q4engine.exe`.
+- Sets User environment variable `Q4ENGINE_HOME` to the cloned repository path.
+- Idempotently appends `<repo>\bin` to your User `PATH` while preserving all existing entries.
+
+Installer flags:
+- `-SkipBuild` — Skip CMake/Go builds and only copy `build\Release\q4engine.exe` + configure `Q4ENGINE_HOME` / User `PATH`.
+- `-Rebuild` — Force recompiling `q4engine.exe` and `q4.exe`.
+- `-NoPath` — Skip modifying User `PATH` (still installs binaries into `bin\` and sets `Q4ENGINE_HOME`).
+- `-CudaArch <75|86|89|120>` — CUDA architecture passed to CMake when configuring `build\` (default `86`).
+
+Open a new terminal (or run `q4 setup` later from inside the repo) and launch `q4` or `q4engine` from **any directory** — relative model paths like `models\Qwen4-35B-A3B-Uncensored-AD-IQ2_XS.gguf` automatically resolve across CWD, `%Q4ENGINE_HOME%\`, `<exe_dir>\`, `<exe_dir>\..\`, and `<exe_dir>\..\..\`.
+
+---
+
+## ✨ Charm Bracelet Terminal UI (`q4`)
+
+Built with **Bubble Tea**, **Bubbles**, **Lip Gloss**, and **Glamour** (`tui/`), `q4` provides a sleek terminal interface with live NVML GPU thermal indicators (`<70°C` emerald, `70–77°C` amber, `>=78°C` rose), VRAM/tok/s telemetry, Markdown code rendering, and collapsible `<think>` reasoning blocks.
+
+### Launch Modes
+```powershell
+# Launch the interactive Profile Picker (detects AD-IQ2_XS & AD-IQ3_S in $Q4ENGINE_HOME\models)
+q4
+
+# Skip the picker, auto-start q4engine --server, and enter Chat TUI
+q4 --profile fast-2bit
+q4 --profile quality-3bit
+q4 -m path\to\custom.gguf
+
+# Attach TUI to an already-running q4engine --server without spawning a child process
+q4 --url http://127.0.0.1:8080
+
+# Passthrough wrappers & setup helper
+q4 bench 512,128 --profile fast-2bit
+q4 serve --profile fast-2bit --port 8080
+q4 setup [--skip-build] [--rebuild] [--no-path] [--cuda-arch 86]
+q4 --version
+q4 --help
+```
+
+### TUI Keybindings & Slash Commands
+
+| Context | Key / Command | Action |
+|---|---|---|
+| **Launcher** | `↑` / `↓` | Select `fast-2bit`, `quality-3bit`, or custom GGUF |
+| **Launcher** | `Enter` | Start `q4engine --server` on an ephemeral localhost port & open Chat |
+| **Launcher** | `t` / `Ctrl+T` | Toggle `<think>` reasoning mode on/off |
+| **Launcher** | `←` / `→` | Adjust `--max-gpu-temp` thermal limit |
+| **Launcher** | `q` / `Ctrl+C` | Quit |
+| **Chat** | `Enter` | Send prompt |
+| **Chat** | `Alt+Enter` / `Ctrl+J` | Insert newline in composer |
+| **Chat** | `Esc` | Cancel active streaming generation |
+| **Chat** | `Ctrl+T` | Expand / collapse `<think>` reasoning blocks |
+| **Chat** | `Ctrl+P` | Switch profile (cleanly stops managed child server) |
+| **Chat** | `Ctrl+L` | Clear conversation |
+| **Chat** | `PgUp` / `PgDn` | Scroll chat viewport |
+| **Chat** | `Ctrl+C` | Quit cleanly (terminates managed child server) |
+| **Slash** | `/clear`, `/profile`, `/think`, `/stats`, `/help`, `/quit` | Clear chat, switch profile, toggle `<think>`, insert live `/v1/stats` card, show help, or exit |
 
 ---
 
@@ -185,39 +260,42 @@ When GPU temperature reaches `--max-gpu-temp` (`78°C` by default), `ThermalGuar
 | `-h, --help` | — | Show help message and exit |
 
 ### Interactive Chat & One-Shot Modes
+Once installed via `scripts\install.ps1`, run `q4engine` from **any directory** (or directly via `.\build\Release\q4engine.exe`):
 ```powershell
 # Interactive streaming chat REPL with fast 2-bit profile (supports /clear, /stats, /quit)
-.\build\Release\q4engine.exe --profile fast-2bit -i
+q4engine --profile fast-2bit -i
 
 # Interactive chat with 3-bit quality profile
-.\build\Release\q4engine.exe --profile quality-3bit -i
+q4engine --profile quality-3bit -i
 
 # Override profile settings (explicit flags always win)
-.\build\Release\q4engine.exe --profile fast-2bit --threads 8 --max-gpu-temp 0 --bench 512,128
+q4engine --profile fast-2bit --threads 8 --max-gpu-temp 0 --bench 512,128
 
 # One-shot prompt (greedy, thinking disabled)
-.\build\Release\q4engine.exe --profile fast-2bit --no-thinking --temp 0 --max-tokens 256 --prompt "Write a C++ function to reverse a string."
+q4engine --profile fast-2bit --no-thinking --temp 0 --max-tokens 256 --prompt "Write a C++ function to reverse a string."
 
 # Benchmark profiler (3-bit quality vs 2-bit fast)
-.\build\Release\q4engine.exe --profile quality-3bit --bench 512,128
-.\build\Release\q4engine.exe --profile fast-2bit --bench 512,128
+q4engine --profile quality-3bit --bench 512,128
+q4engine --profile fast-2bit --bench 512,128
 ```
 
 ### OpenAI-Compatible Local HTTP/SSE Server
 Start the server:
 ```powershell
-.\build\Release\q4engine.exe --profile fast-2bit --server --host 127.0.0.1 --port 8080
+q4engine --profile fast-2bit --server --host 127.0.0.1 --port 8080
 ```
 
 Available endpoints:
 - `GET /health` -> `200 {"status":"ok","model":"qwen4-35b-a3b"}`
 - `GET /v1/models` -> `200` OpenAI models list (`"id":"qwen4-35b-a3b"`)
+- `GET /v1/stats` -> `200` live telemetry JSON (`model`, `profile`, `expert_io`, `ctx`, `threads`, `gpu_temp_c`, `gpu_peak_temp_c`, `gpu_power_w`, `max_gpu_temp_c`, `vram_used_mib`, `vram_total_mib`, `ram_ws_mib`, `last_decode_tok_s`, `last_prefill_tok_s`, `mtp_enabled`, `mtp_acceptance_pct`, `tier_vram_pct`, `tier_ram_pct`, `tier_nvme_pct`)
 - `POST /v1/chat/completions` -> OpenAI chat completions JSON (`stream: false`) or `text/event-stream` SSE (`stream: true`), automatically separating `<think>...</think>` into `reasoning_content` (or `delta.reasoning_content`) and final output into `content` (or `delta.content`).
 
 Example `curl` requests:
 ```bash
-# Health check
+# Health check & live GPU/cache telemetry
 curl http://127.0.0.1:8080/health
+curl http://127.0.0.1:8080/v1/stats
 
 # List models
 curl http://127.0.0.1:8080/v1/models
@@ -254,11 +332,21 @@ curl -N -X POST http://127.0.0.1:8080/v1/chat/completions \
 Q4ENGINE/
 ├── .github/
 │   └── workflows/
-│       └── ci.yml                        # Windows MSVC 2022 + CUDA sm_86 build & CPU test CI
+│       └── ci.yml                        # Windows MSVC/CUDA sm_86 + Go TUI CI & hygiene checks
 ├── .gitignore
 ├── CMakeLists.txt
 ├── LICENSE
 ├── README.md
+├── bin/                                  # Installed q4.exe & q4engine.exe via scripts/install.ps1 (git-ignored)
+├── scripts/
+│   └── install.ps1                       # Builds & installs bin/{q4,q4engine}.exe, Q4ENGINE_HOME & User PATH
+├── tui/
+│   ├── go.mod / go.sum                   # Charm Bracelet stack (bubbletea, bubbles, lipgloss, glamour)
+│   ├── main.go                           # q4 CLI (TUI launcher, bench, serve, setup, --version, --help)
+│   └── internal/
+│       ├── backend/manager.go            # Engine/model discovery, ephemeral port server & process lifecycle
+│       ├── client/client.go              # OpenAI SSE streaming client & /v1/stats telemetry fetcher
+│       └── ui/{styles.go, model.go}      # Bubble Tea views, collapsible <think>, Glamour markdown & /stats card
 ├── cmake/
 │   ├── task2.cmake                       # Task 2: ThreadPool, Profiler, ThermalGuard + test_thread_pool
 │   ├── task3.cmake                       # Task 3: q4_gguf library + test_gguf
@@ -332,8 +420,8 @@ Q4ENGINE/
     ├── test_moe_hybrid.cpp               # Concurrent GPU/CPU 3-tier MoE & prefill dedup parity
     ├── test_forward_parity.cpp           # Live 40-layer forward coherence, VRAM & RAM gate
     ├── test_mtp_sampler.cpp              # Sampler tests & live 32/32 bit-exact greedy MTP parity
-    ├── test_http_server.cpp              # JSON parser, ThinkStreamSplitter & Winsock2 SSE tests
-    └── test_profiles_thermal.cpp         # CLI preset override & NVML ThermalGuard curve tests
+    ├── test_http_server.cpp              # JSON parser, ThinkStreamSplitter, /v1/stats & Winsock2 SSE tests
+    └── test_profiles_thermal.cpp         # CLI preset override, portable path resolution & ThermalGuard tests
 ```
 
 ---
