@@ -26,7 +26,7 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@v7.0.1
 
-      - name: Repository hygiene guardrail (no .gguf or >5 MB files)
+      - name: Repository hygiene guardrail (no .gguf, .exe, >5 MB, or personal paths)
         shell: pwsh
         run: |
           $ErrorActionPreference = 'Stop'
@@ -38,7 +38,13 @@ jobs:
           if ($ggufFiles.Count -gt 0) {
             throw "Tracked .gguf files are forbidden: $($ggufFiles -join ', ')"
           }
+          $exeFiles = @($tracked | Where-Object { $_ -match '\.exe$' })
+          if ($exeFiles.Count -gt 0) {
+            throw "Tracked .exe files are forbidden: $($exeFiles -join ', ')"
+          }
           $oversized = @()
+          $pathLeaks = @()
+          $leakRegex = '([A-Za-z]:[/\\]+Users[/\\]+|[D-Z]:[/\\]+Qwen4)'
           foreach ($path in $tracked) {
             if (Test-Path -LiteralPath $path -PathType Leaf) {
               $bytes = (Get-Item -LiteralPath $path).Length
@@ -46,12 +52,19 @@ jobs:
                 $mb = [math]::Round($bytes / 1MB, 2)
                 $oversized += "$path ($mb MB)"
               }
+              $hits = Select-String -LiteralPath $path -Pattern $leakRegex -ErrorAction SilentlyContinue
+              foreach ($hit in $hits) {
+                $pathLeaks += "$($path):$($hit.LineNumber): $($hit.Line.Trim())"
+              }
             }
           }
           if ($oversized.Count -gt 0) {
             throw "Tracked files > 5 MB are forbidden: $($oversized -join ', ')"
           }
-          Write-Host "Repo hygiene OK ($($tracked.Count) tracked files, 0 .gguf, 0 files > 5 MB)."
+          if ($pathLeaks.Count -gt 0) {
+            throw "Personal drive/user paths are forbidden in tracked files:`n$($pathLeaks -join "`n")"
+          }
+          Write-Host "Repo hygiene OK ($($tracked.Count) tracked files, 0 .gguf, 0 .exe, 0 files > 5 MB, 0 personal paths)."
 
       - name: Install CUDA Toolkit 13.3.1 (network minimal sub-packages)
         id: cuda-toolkit
@@ -120,4 +133,56 @@ jobs:
           ctest --test-dir build -C Release --output-on-failure -V -R '^(test_types|test_thread_pool|test_gguf|test_tokenizer|test_quant_cpu|test_nvme_ple|test_expert_cache|test_http_server|test_profiles_thermal)$'
           if ($LASTEXITCODE -ne 0) {
             throw "CTest failed with exit code $LASTEXITCODE"
+          }
+
+  build-and-test-tui:
+    name: Windows Go TUI Vet, Test & Build (Charm)
+    runs-on: windows-2022
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7.0.1
+
+      - name: Set up Go
+        uses: actions/setup-go@v5
+        with:
+          go-version-file: 'tui/go.mod'
+          cache-dependency-path: 'tui/go.sum'
+
+      - name: Vet Go TUI
+        working-directory: tui
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          go vet ./...
+          if ($LASTEXITCODE -ne 0) {
+            throw "go vet failed with exit code $LASTEXITCODE"
+          }
+
+      - name: Run Go TUI tests
+        working-directory: tui
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          go test -v ./...
+          if ($LASTEXITCODE -ne 0) {
+            throw "go test failed with exit code $LASTEXITCODE"
+          }
+
+      - name: Build and smoke-test q4.exe
+        working-directory: tui
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          go build -o q4.exe .
+          if ($LASTEXITCODE -ne 0) {
+            throw "go build failed with exit code $LASTEXITCODE"
+          }
+          .\q4.exe --version
+          if ($LASTEXITCODE -ne 0) {
+            throw "q4.exe --version failed with exit code $LASTEXITCODE"
+          }
+          .\q4.exe --help
+          if ($LASTEXITCODE -ne 0) {
+            throw "q4.exe --help failed with exit code $LASTEXITCODE"
           }

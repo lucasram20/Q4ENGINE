@@ -2,6 +2,7 @@
 build/
 build*/
 out/
+bin/
 
 # Large GGUF model weights and caches (never commit)
 models/*.gguf
@@ -16,6 +17,7 @@ models/.cache/
 
 # Compiled binaries and objects
 *.exe
+tui/q4.exe
 *.obj
 *.o
 *.lib
