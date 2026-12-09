@@ -6,12 +6,16 @@
       "model": "/content/basalt-packs/Qwen4-35B-A3B-Uncensored-NVFP4.basalt",
       "gpu": "0",
       "kv": "int8",
-      "max-context": 524288,
+      "max-context": 1048576,
       "ple-io": "ram",
       "vision": "dynamic",
       "drafter": "dflash2",
       "spec": 8,
-      "max-running": 4
+      "max-running": 4,
+      "fit-max-tokens": true,
+      "grammar": true,
+      "answer-room": "auto",
+      "thinking-loop-tokens": 256
     }
   ],
   "engine": {
@@ -20,6 +24,9 @@
   },
   "server": {
     "host": "127.0.0.1",
-    "port": 8080
+    "port": 8080,
+    "allowed-host": [
+      "q4.example.com"
+    ]
   }
 }

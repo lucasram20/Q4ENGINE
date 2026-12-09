@@ -14,8 +14,11 @@ param(
     [string]$Session = "q4-basalt",
     [ValidateSet("nvfp4", "mxfp8")]
     [string]$Pack = "nvfp4",
-    [int]$MaxContext = 524288,
+    [int]$MaxContext = 1048576,
     [int]$Port = 8080,
+    [string]$Domain = "",
+    [string]$ApiKey = "",
+    [string]$CfToken = "",
     [switch]$Drive,
     [switch]$TunnelOnly,
     [switch]$Stop
@@ -97,20 +100,59 @@ if (-not $TunnelOnly) {
         exit $LASTEXITCODE
     }
 
-    Write-Host "==> Launching Basalt setup & server on Colab G4 (logs: /content/basalt.log)..." -ForegroundColor Cyan
-    $remoteCmd = "sed -i 's/\r$//' /content/setup_basalt.sh && chmod +x /content/setup_basalt.sh && pkill -f '[b]asalt serve' 2>/dev/null || true; nohup env PACK_FORMAT=$Pack MAX_CONTEXT=$MaxContext BASALT_PORT=$Port /content/setup_basalt.sh > /content/basalt.log 2>&1 < /dev/null &"
+    if (-not $Domain)  { $Domain  = $env:CUSTOM_DOMAIN }
+    if (-not $ApiKey)  { $ApiKey  = $env:BASALT_API_KEY }
+    if (-not $CfToken) { $CfToken = $env:CLOUDFLARE_TUNNEL_TOKEN }
+
+    if ($CfToken) {
+        if (-not $ApiKey -or $ApiKey.Length -lt 24) {
+            Write-Error "Security guardrail: -CfToken / CLOUDFLARE_TUNNEL_TOKEN requires -ApiKey / BASALT_API_KEY (>= 24 chars)."
+            exit 1
+        }
+        if (-not $Domain) {
+            Write-Error "Set -Domain / CUSTOM_DOMAIN (e.g. q4.yourdomain.com) so Basalt allows its Host header."
+            exit 1
+        }
+        # Upload secrets in a chmod 600 env file so tokens never appear in remote shell argv/ps aux
+        $tmpEnv = Join-Path $env:TEMP ("q4_basalt_env_" + [Guid]::NewGuid().ToString("N") + ".env")
+        try {
+            $envContent = @(
+                "PACK_FORMAT=$Pack"
+                "MAX_CONTEXT=$MaxContext"
+                "BASALT_PORT=$Port"
+                "CUSTOM_DOMAIN=$Domain"
+                "BASALT_API_KEY=$ApiKey"
+                "CLOUDFLARE_TUNNEL_TOKEN=$CfToken"
+            ) -join "`n"
+            [System.IO.File]::WriteAllText($tmpEnv, $envContent + "`n", (New-Object System.Text.UTF8Encoding($false)))
+            & $colabBin upload -s $Session $tmpEnv /content/.basalt.env
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+        } finally {
+            Remove-Item -Force -ErrorAction SilentlyContinue $tmpEnv
+        }
+        Write-Host "==> Launching Basalt + permanent Cloudflare Named Tunnel on Colab G4 (logs: /content/basalt.log)..." -ForegroundColor Cyan
+        $remoteCmd = "chmod 600 /content/.basalt.env && sed -i 's/\r$//' /content/setup_basalt.sh && chmod +x /content/setup_basalt.sh && pkill -f '[b]asalt serve' 2>/dev/null || true; pkill -f '[c]loudflared tunnel' 2>/dev/null || true; nohup bash -c 'set -a; source /content/.basalt.env; rm -f /content/.basalt.env; set +a; exec /content/setup_basalt.sh' > /content/basalt.log 2>&1 < /dev/null &"
+    } else {
+        Write-Host "==> Launching Basalt setup & server on Colab G4 (logs: /content/basalt.log)..." -ForegroundColor Cyan
+        $remoteCmd = "sed -i 's/\r$//' /content/setup_basalt.sh && chmod +x /content/setup_basalt.sh && pkill -f '[b]asalt serve' 2>/dev/null || true; nohup env PACK_FORMAT=$Pack MAX_CONTEXT=$MaxContext BASALT_PORT=$Port /content/setup_basalt.sh > /content/basalt.log 2>&1 < /dev/null &"
+    }
     & $colabBin ssh -s $Session -- $remoteCmd
     if ($LASTEXITCODE -ne 0) {
         exit $LASTEXITCODE
     }
 
-    Write-Host "==> Waiting for Basalt to load AtomicChat/Qwen4-35B-A3B-Uncensored..." -ForegroundColor Cyan
+    Write-Host "==> Waiting for Basalt to load AtomicChat/Qwen4-35B-A3B-Uncensored (1M context)..." -ForegroundColor Cyan
     Write-Host "    (First-time pack build downloads & converts AtomicChat checkpoint; cached runs boot in <60s.)"
     Write-Host "    Tail live remote logs in another terminal: colab ssh -s $Session -- 'tail -f /content/basalt.log'"
     while ($true) {
         $prevEap = $ErrorActionPreference
         $ErrorActionPreference = "Continue"
-        & $colabBin ssh -s $Session -- "curl -sf http://127.0.0.1:$Port/v1/models >/dev/null" *> $null
+        if ($ApiKey) {
+            $probeCmd = "curl -sf -H ""Authorization: Bearer `$(cat /content/q4engine-basalt/.api_key 2>/dev/null)"" http://127.0.0.1:$Port/v1/models >/dev/null"
+        } else {
+            $probeCmd = "curl -sf http://127.0.0.1:$Port/v1/models >/dev/null"
+        }
+        & $colabBin ssh -s $Session -- $probeCmd *> $null
         $readyCode = $LASTEXITCODE
         $ErrorActionPreference = $prevEap
 
@@ -124,6 +166,16 @@ if (-not $TunnelOnly) {
         Start-Sleep -Seconds 8
     }
     Write-Host "==> Basalt is READY on Colab!" -ForegroundColor Green
+
+    if ($CfToken) {
+        Write-Host ""
+        Write-Host "==> Permanent Cloudflare Named Tunnel is ACTIVE!" -ForegroundColor Green
+        Write-Host "    OpenAI Base URL     : https://$Domain/v1"
+        Write-Host "    Anthropic Endpoint  : https://$Domain/v1/messages"
+        Write-Host "    q4 Charm TUI        : q4 --url https://$Domain --api-key `$env:BASALT_API_KEY"
+        Write-Host "    Stop VM when done   : .\colab\connect_colab.ps1 -Stop -Session $Session"
+        exit 0
+    }
 }
 
 Write-Host ""

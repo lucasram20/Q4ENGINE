@@ -14,7 +14,7 @@ Verified directly from `AtomicChat/Qwen4-35B-A3B-Uncensored-GGUF` (`config.json`
 | --- | --- | --- |
 | **Native Max Context Window (Input + Output)** | **`1,048,576` tokens (1M)** | `max_position_embeddings = 1048576` (30 Gated DeltaNet + 10 QSA Sparse Attention layers, `indexer_budget = 2048`) |
 | **Max Output Tokens (Model Config)** | **Uncapped** (`max_context - prompt_tokens`) | `generation_config.json` sets no hard output ceiling (`eos_token_id: [248046, 248044]`, `temp=1.0`, `top_k=20`, `top_p=0.95`) |
-| **Recommended Colab G4 (96 GB) Setting** | **`524,288` context / `65,536` max output** | Configurable up to full `1,048,576` context via `MAX_CONTEXT=1048576` with `--kv int8` |
+| **Recommended Colab G4 (96 GB) Setting** | **`1,048,576` (1M) context / dynamic max output** | `int8` KV (~12 GB at 1M ctx) + `fit-max-tokens: true` (output dynamically fills remaining context; client templates default to `131,072`) |
 | **Vision Input Budget (Basalt `--vision dynamic`)** | Up to **`16,384`** image tokens / **`262,144`** video tokens | Borrows expert cache slots only while encoding; zero idle VRAM overhead |
 | **Local 4 GB VRAM (`q4engine`) Setting** | `8,192` (`fast-2bit`) / `16,384` (`quality-3bit`) | Bounded by 4 GB VRAM + 16 GB RAM budget |
 
@@ -102,22 +102,50 @@ colab stop -s q4-basalt
 
 ---
 
-## 4. Alternative: Browser Colab Notebook (No WSL / CLI Needed)
+## 4. Permanent Custom Domain with Cloudflare Named Tunnel (Hardened Security)
 
-If you prefer launching from the Colab web UI:
-1. Upload or open [`colab/qwen4_basalt_colab.ipynb`](qwen4_basalt_colab.ipynb) in Google Colab.
-2. Select **Runtime → Change runtime type → G4 (RTX PRO 6000)**.
-3. Run cells 1–4. Cell 4 prints your temporary `https://....trycloudflare.com` URL and generated `BASALT_API_KEY` Bearer token.
+Instead of getting a new temporary `trycloudflare.com` URL on every Colab session, you can bind a **permanent subdomain** (e.g. `https://q4.yourdomain.com`) via a free **Cloudflare Named Tunnel** with defense-in-depth security:
+
+### Security Architecture (4 Layers)
+1. **Loopback-only origin:** Basalt binds strictly to `127.0.0.1:8080` on Colab (zero public/inbound ports opened).
+2. **Mandatory Bearer API Key (`--api-key-file`):** `setup_basalt.sh` **refuses to start** a Cloudflare Tunnel unless `BASALT_API_KEY` is at least 24 characters long, stores it in a `chmod 600` file (hidden from `ps aux`), and Basalt enforces constant-time key verification on every `/v1/*` request (`Authorization: Bearer` or `x-api-key`).
+3. **Strict `Host` Header Allowlist (`allowed-host`):** Basalt only accepts requests matching your exact `CUSTOM_DOMAIN` (blocking Host-header spoofing and DNS rebinding).
+4. **Cloudflare Zero Trust Edge Protection (Recommended):** Add a Cloudflare **WAF Rate Limit** or **Zero Trust Access Policy / Service Token** on `q4.yourdomain.com` so unauthenticated scanners are blocked at Cloudflare's edge before ever reaching Colab.
+
+### One-Time Cloudflare Setup (2 Minutes)
+1. In the **Cloudflare Zero Trust Dashboard** → **Networks → Tunnels → Create a tunnel → Cloudflared**, name it `q4engine-colab`, and copy the tunnel token (`eyJ...`).
+2. Under the tunnel's **Public Hostname** tab, add:
+   - **Subdomain / Domain:** `q4.yourdomain.com`
+   - **Service Type:** `HTTP`
+   - **URL:** `127.0.0.1:8080`
+3. Generate a strong Bearer API key locally:
+   ```powershell
+   python -c "import secrets; print('q4-' + secrets.token_urlsafe(32))"
+   ```
+4. Store these three values in **Google Colab Secrets** (left sidebar key icon, toggle **Notebook access** ON) — **never commit them to git**:
+   - `BASALT_API_KEY` = your generated key (`q4-...`)
+   - `CLOUDFLARE_TUNNEL_TOKEN` = your tunnel token (`eyJ...`)
+   - `CUSTOM_DOMAIN` = `q4.yourdomain.com`
+
+### Launch (Browser Colab Notebook or CLI)
+- **Browser Colab Notebook:** Upload or open [`colab/qwen4_basalt_colab.ipynb`](qwen4_basalt_colab.ipynb) with **Runtime → G4 (RTX PRO 6000)** and run cells 1–4.
+- **PowerShell CLI (with Colab G4):**
+  ```powershell
+  $env:CUSTOM_DOMAIN = "q4.yourdomain.com"
+  $env:BASALT_API_KEY = "q4-..."
+  $env:CLOUDFLARE_TUNNEL_TOKEN = "eyJ..."
+  .\colab\connect_colab.ps1 -Drive
+  ```
 
 ---
 
 ## 5. Connecting OpenCode, Pi, and `q4` TUI
 
-Basalt exposes both **OpenAI** (`/v1/chat/completions`, `/v1/models`, `/v1/responses`) and **Anthropic** (`/v1/messages`) APIs under the model ID **`AtomicChat/Qwen4-35B-A3B-Uncensored`**.
+Basalt exposes both **OpenAI** (`/v1/chat/completions`, `/v1/models`, `/v1/responses`) and **Anthropic** (`/v1/messages`) APIs under the model ID **`AtomicChat/Qwen4-35B-A3B-Uncensored`** with native `x-opencode-session-id` / `x-session-id` prefix-cache slot routing.
 
 ### OpenCode (`opencode.json`)
 
-Copy [`colab/clients/opencode.json`](clients/opencode.json) to your project root (or `~/.config/opencode/opencode.json`):
+Copy [`colab/clients/opencode.json`](clients/opencode.json) to your project root (or `%USERPROFILE%\.config\opencode\opencode.json`), replace `q4.example.com` with your permanent domain (or `http://127.0.0.1:8080` if using SSH forwarding), set `$env:BASALT_API_KEY`, and launch `opencode`:
 
 ```json
 {
@@ -125,19 +153,19 @@ Copy [`colab/clients/opencode.json`](clients/opencode.json) to your project root
   "provider": {
     "q4engine-colab": {
       "npm": "@ai-sdk/openai-compatible",
-      "name": "Q4ENGINE Colab (Basalt G4)",
+      "name": "Q4ENGINE Colab (Basalt G4 1M)",
       "options": {
-        "baseURL": "http://127.0.0.1:8080/v1",
+        "baseURL": "https://q4.example.com/v1",
         "apiKey": "{env:BASALT_API_KEY}"
       },
       "models": {
         "AtomicChat/Qwen4-35B-A3B-Uncensored": {
-          "name": "Qwen4-35B-A3B-Uncensored (Basalt NVFP4)",
+          "name": "Qwen4-35B-A3B-Uncensored (Basalt NVFP4 · 1M ctx)",
           "tool_call": true,
           "reasoning": true,
           "limit": {
-            "context": 524288,
-            "output": 65536
+            "context": 1048576,
+            "output": 131072
           }
         }
       }
@@ -147,48 +175,18 @@ Copy [`colab/clients/opencode.json`](clients/opencode.json) to your project root
 }
 ```
 
-> Using the browser Cloudflare tunnel? Replace `http://127.0.0.1:8080/v1` with `https://<your-tunnel>.trycloudflare.com/v1` and set `BASALT_API_KEY` in your shell. For SSH local forwarding (`connect_colab.sh`), set `BASALT_API_KEY=local-colab-ssh`.
-
 ### Pi Coding Agent (`~/.pi/agent/models.json`)
 
-Copy or merge [`colab/clients/pi-models.json`](clients/pi-models.json) into `~/.pi/agent/models.json` (on Windows: `%USERPROFILE%\.pi\agent\models.json`):
-
-```json
-{
-  "providers": {
-    "q4engine-colab": {
-      "baseUrl": "http://127.0.0.1:8080/v1",
-      "api": "openai-completions",
-      "apiKey": "local-colab-ssh",
-      "models": [
-        {
-          "id": "AtomicChat/Qwen4-35B-A3B-Uncensored",
-          "name": "Qwen4-35B-A3B-Uncensored (Basalt G4)",
-          "api": "openai-completions",
-          "provider": "q4engine-colab",
-          "reasoning": true,
-          "input": ["text", "image"],
-          "contextWindow": 524288,
-          "maxTokens": 65536
-        }
-      ]
-    }
-  }
-}
-```
-
-Then select the model in Pi with `/model` → `q4engine-colab / AtomicChat/Qwen4-35B-A3B-Uncensored`.
+Copy or merge [`colab/clients/pi-models.json`](clients/pi-models.json) into `%USERPROFILE%\.pi\agent\models.json` (or `~/.pi/agent/models.json`), replace `q4.example.com` with your domain, set `$env:BASALT_API_KEY`, and pick `/model` → `q4engine-colab / AtomicChat/Qwen4-35B-A3B-Uncensored`.
 
 ### `q4` Charm TUI (`q4 --url`)
 
-Attach the `Q4ENGINE` Charm Bracelet TUI directly to your Colab Basalt server (automatically detects and displays `AtomicChat/Qwen4-35B-A3B-Uncensored` from `GET /v1/models`):
-
 ```powershell
-# Over Colab CLI SSH tunnel (no API key required):
-q4 --url http://127.0.0.1:8080
+# Over your permanent Cloudflare domain (reads Q4_API_KEY or --api-key):
+q4 --url https://q4.yourdomain.com --api-key $env:BASALT_API_KEY
 
-# Over Cloudflare Quick Tunnel (with Bearer API key):
-q4 --url https://<your-tunnel>.trycloudflare.com --api-key <BASALT_API_KEY>
+# Or over Colab CLI SSH local port forwarding:
+q4 --url http://127.0.0.1:8080
 ```
 
 ---

@@ -1,13 +1,13 @@
 {
   "providers": {
     "q4engine-colab": {
-      "baseUrl": "http://127.0.0.1:8080/v1",
+      "baseUrl": "https://q4.example.com/v1",
       "api": "openai-completions",
-      "apiKey": "local-colab-ssh",
+      "apiKey": "$BASALT_API_KEY",
       "models": [
         {
           "id": "AtomicChat/Qwen4-35B-A3B-Uncensored",
-          "name": "Qwen4-35B-A3B-Uncensored (Basalt G4)",
+          "name": "Qwen4-35B-A3B-Uncensored (Basalt G4 · 1M ctx)",
           "api": "openai-completions",
           "provider": "q4engine-colab",
           "reasoning": true,
@@ -15,8 +15,8 @@
             "text",
             "image"
           ],
-          "contextWindow": 524288,
-          "maxTokens": 65536
+          "contextWindow": 1048576,
+          "maxTokens": 131072
         }
       ]
     }

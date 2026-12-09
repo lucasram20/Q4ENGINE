@@ -1,24 +1,27 @@
 #!/usr/bin/env bash
 # ==============================================================================
 # Q4ENGINE — Google Colab G4 (RTX PRO 6000 Blackwell 96 GB) + Basalt Setup
-# Sets up jesdga95/basalt with AtomicChat/Qwen4-35B-A3B-Uncensored (NVFP4 or MXFP8)
-# and serves OpenAI (/v1/chat/completions) + Anthropic (/v1/messages) APIs.
+# Sets up jesdga95/basalt with AtomicChat/Qwen4-35B-A3B-Uncensored (NVFP4 or MXFP8),
+# full 1M (1,048,576) native context, dynamic max_tokens clamping, and optional
+# secure permanent Cloudflare Named Tunnel (custom domain + mandatory Bearer auth).
 # ==============================================================================
 set -euo pipefail
 
 PACK_FORMAT="${PACK_FORMAT:-nvfp4}"              # nvfp4 (~34.4 GB, fast) | mxfp8 (~61.9 GB, near-BF16)
 PLE_QUANT="${PLE_QUANT:-iq4_nl}"                 # iq4_nl | q8_0 (used for nvfp4; mxfp8 always uses q8_0)
 MODEL_ALIAS="${MODEL_ALIAS:-AtomicChat/Qwen4-35B-A3B-Uncensored}"
-MAX_CONTEXT="${MAX_CONTEXT:-524288}"             # up to 1048576 (1M native)
-KV_CACHE="${KV_CACHE:-int8}"                     # int8 (recommended) | fp16
+MAX_CONTEXT="${MAX_CONTEXT:-1048576}"            # full 1M (1,048,576) native context window
+KV_CACHE="${KV_CACHE:-int8}"                     # int8 (recommended: ~12 GB KV at 1M ctx) | fp16
 PLE_IO="${PLE_IO:-ram}"                          # ram (fast on Colab high RAM) | direct (SSD)
 VISION_MODE="${VISION_MODE:-dynamic}"            # dynamic | off
 DRAFTER_MODE="${DRAFTER_MODE:-dflash2}"          # dflash2 | mtp
 SPEC_TOKENS="${SPEC_TOKENS:-8}"                  # 0 disables speculation
 MAX_RUNNING="${MAX_RUNNING:-4}"                  # parallel slots for OpenCode / Pi
-BASALT_HOST="${BASALT_HOST:-127.0.0.1}"
+BASALT_HOST="${BASALT_HOST:-127.0.0.1}"          # always loopback; expose via SSH or Cloudflare Tunnel
 BASALT_PORT="${BASALT_PORT:-8080}"
-BASALT_API_KEY="${BASALT_API_KEY:-}"
+BASALT_API_KEY="${BASALT_API_KEY:-}"             # written to chmod 600 --api-key-file (never in ps aux)
+CUSTOM_DOMAIN="${CUSTOM_DOMAIN:-}"               # e.g. q4.yourdomain.com (added to Basalt allowed-host)
+CLOUDFLARE_TUNNEL_TOKEN="${CLOUDFLARE_TUNNEL_TOKEN:-}" # optional permanent Cloudflare Named Tunnel token
 WORK_DIR="${WORK_DIR:-/content/q4engine-basalt}"
 HF_REPO="${HF_REPO:-AtomicChat/Qwen4-35B-A3B-Uncensored-GGUF}"
 DRAFTER_REPO="${DRAFTER_REPO:-RadixArk/Qwen4-35B-A3B-Dflash2}"
@@ -26,33 +29,37 @@ BUILD_ONLY=0
 
 while [[ $# -gt 0 ]]; do
   case "$1" in
-    --pack)        PACK_FORMAT="$2"; shift 2 ;;
-    --ple-q)       PLE_QUANT="$2"; shift 2 ;;
-    --alias)       MODEL_ALIAS="$2"; shift 2 ;;
-    --max-context) MAX_CONTEXT="$2"; shift 2 ;;
-    --kv)          KV_CACHE="$2"; shift 2 ;;
-    --ple-io)      PLE_IO="$2"; shift 2 ;;
-    --vision)      VISION_MODE="$2"; shift 2 ;;
-    --max-running) MAX_RUNNING="$2"; shift 2 ;;
-    --host)        BASALT_HOST="$2"; shift 2 ;;
-    --port)        BASALT_PORT="$2"; shift 2 ;;
-    --api-key)     BASALT_API_KEY="$2"; shift 2 ;;
-    --cache-dir)   PACK_CACHE_DIR="$2"; shift 2 ;;
-    --build-only)  BUILD_ONLY=1; shift ;;
+    --pack)          PACK_FORMAT="$2"; shift 2 ;;
+    --ple-q)         PLE_QUANT="$2"; shift 2 ;;
+    --alias)         MODEL_ALIAS="$2"; shift 2 ;;
+    --max-context)   MAX_CONTEXT="$2"; shift 2 ;;
+    --kv)            KV_CACHE="$2"; shift 2 ;;
+    --ple-io)        PLE_IO="$2"; shift 2 ;;
+    --vision)        VISION_MODE="$2"; shift 2 ;;
+    --max-running)   MAX_RUNNING="$2"; shift 2 ;;
+    --host)          BASALT_HOST="$2"; shift 2 ;;
+    --port)          BASALT_PORT="$2"; shift 2 ;;
+    --api-key)       BASALT_API_KEY="$2"; shift 2 ;;
+    --domain)        CUSTOM_DOMAIN="$2"; shift 2 ;;
+    --cf-token)      CLOUDFLARE_TUNNEL_TOKEN="$2"; shift 2 ;;
+    --cache-dir)     PACK_CACHE_DIR="$2"; shift 2 ;;
+    --build-only)    BUILD_ONLY=1; shift ;;
     -h|--help)
       cat <<'EOF'
 Usage: setup_basalt.sh [options]
   --pack nvfp4|mxfp8     Pack format (default: nvfp4 ~34.4 GB; mxfp8 ~61.9 GB)
   --ple-q iq4_nl|q8_0    PLE n-gram table quant for nvfp4 (default: iq4_nl)
   --alias NAME           Served API model ID (default: AtomicChat/Qwen4-35B-A3B-Uncensored)
-  --max-context N        Context window up to 1048576 (default: 524288)
+  --max-context N        Context window up to 1048576 (default: 1048576 / 1M)
   --kv int8|fp16         KV cache precision (default: int8)
   --ple-io ram|direct    PLE table storage (default: ram)
   --vision dynamic|off   Vision encoder mode (default: dynamic)
   --max-running N        Concurrent request slots (default: 4)
   --host IP              Bind host (default: 127.0.0.1)
   --port N               Bind port (default: 8080)
-  --api-key KEY          Optional Bearer API key (required if binding non-loopback)
+  --api-key KEY          Bearer API key (MANDATORY >=24 chars if using Cloudflare Tunnel)
+  --domain HOSTNAME      Permanent Cloudflare domain (e.g. q4.example.com) for Host-header allowlist
+  --cf-token TOKEN       Cloudflare Named Tunnel token (prefer env CLOUDFLARE_TUNNEL_TOKEN)
   --cache-dir DIR        Directory to read/save built .basalt pack
   --build-only           Install Basalt & build/cache .basalt pack without starting server
 EOF
@@ -64,6 +71,22 @@ EOF
       ;;
   esac
 done
+
+# Strip scheme/path if user passed https://q4.example.com/
+if [[ -n "$CUSTOM_DOMAIN" ]]; then
+  CUSTOM_DOMAIN="${CUSTOM_DOMAIN#https://}"
+  CUSTOM_DOMAIN="${CUSTOM_DOMAIN#http://}"
+  CUSTOM_DOMAIN="${CUSTOM_DOMAIN%%/*}"
+fi
+
+# Security guardrail: refuse to expose a permanent Cloudflare Tunnel without a strong API key
+if [[ -n "$CLOUDFLARE_TUNNEL_TOKEN" ]]; then
+  if [[ ${#BASALT_API_KEY} -lt 24 ]]; then
+    echo "Security error: CLOUDFLARE_TUNNEL_TOKEN is set, so BASALT_API_KEY (>= 24 chars) is REQUIRED." >&2
+    echo "                Generate one with: python3 -c \"import secrets; print('q4-' + secrets.token_urlsafe(32))\"" >&2
+    exit 1
+  fi
+fi
 
 case "$PACK_FORMAT" in
   nvfp4) PACK_FILENAME="Qwen4-35B-A3B-Uncensored-NVFP4.basalt" ;;
@@ -97,8 +120,7 @@ echo "    Detected GPU: $GPU_INFO"
 if [[ "$GPU_CC" != 12.* ]]; then
   echo "Error: Basalt requires an NVIDIA Blackwell GPU (compute capability 12.0 / sm_120)." >&2
   echo "       Detected compute capability: $GPU_CC ($GPU_INFO)" >&2
-  echo "       On Google Colab, select the G4 (NVIDIA RTX PRO 6000 Blackwell 96 GB) runtime:" >&2
-  echo "         colab new -s q4-basalt --gpu G4" >&2
+  echo "       On Google Colab, select the G4 (NVIDIA RTX PRO 6000 Blackwell 96 GB) runtime." >&2
   exit 1
 fi
 
@@ -177,7 +199,6 @@ elif [[ -f "$LOCAL_PACK" ]]; then
   echo "    Found local pack at $LOCAL_PACK"
   ACTIVE_PACK="$LOCAL_PACK"
 else
-  # Ensure tools/convert/convert.py is available (clone source repo if release archive omits converter)
   CONVERT_PY="$BASALT_DIR/tools/convert/convert.py"
   if [[ ! -f "$CONVERT_PY" ]]; then
     if [[ ! -d "$BASALT_SRC/.git" ]]; then
@@ -248,7 +269,6 @@ else
       --out "$LOCAL_PACK"
   fi
 
-  # Clean raw downloaded shards to reclaim disk space once .basalt pack is built.
   rm -rf "$CKPT_ROOT" "$DRAFTER_DIR"
 
   if [[ "$PACK_CACHE_DIR" != "$WORK_DIR" ]]; then
@@ -262,33 +282,49 @@ else
 fi
 
 echo "==> [5/5] Writing Basalt v2 config ($WORK_DIR/basalt_config.json)..."
-cat > "$WORK_DIR/basalt_config.json" <<EOF
-{
-  "version": 2,
-  "models": [
-    {
-      "alias": "${MODEL_ALIAS}",
-      "model": "${ACTIVE_PACK}",
-      "gpu": "0",
-      "kv": "${KV_CACHE}",
-      "max-context": ${MAX_CONTEXT},
-      "ple-io": "${PLE_IO}",
-      "vision": "${VISION_MODE}",
-      "drafter": "${DRAFTER_MODE}",
-      "spec": ${SPEC_TOKENS},
-      "max-running": ${MAX_RUNNING}
-    }
-  ],
-  "engine": {
-    "resident-experts": true,
-    "vram-reserve-mib": 1024
-  },
-  "server": {
-    "host": "${BASALT_HOST}",
-    "port": ${BASALT_PORT}
-  }
+ALLOWED_HOST_JSON=""
+if [[ -n "$CUSTOM_DOMAIN" ]]; then
+  ALLOWED_HOST_JSON=",\n    \"allowed-host\": [\"${CUSTOM_DOMAIN}\"]"
+fi
+
+python3 - <<PY
+import json
+cfg = {
+    "version": 2,
+    "models": [
+        {
+            "alias": "${MODEL_ALIAS}",
+            "model": "${ACTIVE_PACK}",
+            "gpu": "0",
+            "kv": "${KV_CACHE}",
+            "max-context": int("${MAX_CONTEXT}"),
+            "ple-io": "${PLE_IO}",
+            "vision": "${VISION_MODE}",
+            "drafter": "${DRAFTER_MODE}",
+            "spec": int("${SPEC_TOKENS}"),
+            "max-running": int("${MAX_RUNNING}"),
+            "fit-max-tokens": True,
+            "grammar": True,
+            "answer-room": "auto",
+            "thinking-loop-tokens": 256,
+        }
+    ],
+    "engine": {
+        "resident-experts": True,
+        "vram-reserve-mib": 1024,
+    },
+    "server": {
+        "host": "${BASALT_HOST}",
+        "port": int("${BASALT_PORT}"),
+    },
 }
-EOF
+domain = "${CUSTOM_DOMAIN}".strip()
+if domain:
+    cfg["server"]["allowed-host"] = [domain]
+with open("${WORK_DIR}/basalt_config.json", "w", encoding="utf-8") as f:
+    json.dump(cfg, f, indent=2)
+    f.write("\n")
+PY
 
 if [[ "$BUILD_ONLY" == "1" ]]; then
   echo "Build complete! Pack ready at: $ACTIVE_PACK"
@@ -296,13 +332,47 @@ if [[ "$BUILD_ONLY" == "1" ]]; then
   exit 0
 fi
 
-SERVE_ARGS=(serve --config "$WORK_DIR/basalt_config.json")
-if [[ -n "$BASALT_API_KEY" ]]; then
-  SERVE_ARGS+=(--api-key "$BASALT_API_KEY")
+# Start optional Cloudflare Named Tunnel (permanent custom domain, token via env only — never in argv)
+CF_PID=""
+cleanup() {
+  if [[ -n "$CF_PID" ]]; then
+    kill "$CF_PID" 2>/dev/null || true
+  fi
+  rm -f "$WORK_DIR/.api_key"
+}
+trap cleanup EXIT INT TERM
+
+if [[ -n "$CLOUDFLARE_TUNNEL_TOKEN" ]]; then
+  if ! command -v cloudflared >/dev/null 2>&1; then
+    echo "    Installing cloudflared for permanent Cloudflare Named Tunnel..."
+    curl -fsSL https://github.com/cloudflare/cloudflared/releases/latest/download/cloudflared-linux-amd64 \
+      -o /usr/local/bin/cloudflared
+    chmod +x /usr/local/bin/cloudflared
+  fi
+  echo "    Starting Cloudflare Named Tunnel (outbound-only -> http://${BASALT_HOST}:${BASALT_PORT})..."
+  TUNNEL_TOKEN="$CLOUDFLARE_TUNNEL_TOKEN" nohup cloudflared tunnel --no-autoupdate run \
+    > "$WORK_DIR/cloudflared.log" 2>&1 < /dev/null &
+  CF_PID=$!
 fi
 
-echo "==> Starting Basalt server for ${MODEL_ALIAS} on http://${BASALT_HOST}:${BASALT_PORT}"
-echo "    OpenAI API:    http://${BASALT_HOST}:${BASALT_PORT}/v1/chat/completions"
-echo "    Anthropic API: http://${BASALT_HOST}:${BASALT_PORT}/v1/messages"
-echo "    Models list:   http://${BASALT_HOST}:${BASALT_PORT}/v1/models"
-exec "$BASALT_DIR/bin/basalt" "${SERVE_ARGS[@]}"
+SERVE_ARGS=(serve --config "$WORK_DIR/basalt_config.json")
+if [[ -n "$BASALT_API_KEY" ]]; then
+  # Keep the API key out of `ps aux` via chmod 600 --api-key-file
+  umask 077
+  printf '%s\n' "$BASALT_API_KEY" > "$WORK_DIR/.api_key"
+  chmod 600 "$WORK_DIR/.api_key"
+  SERVE_ARGS+=(--api-key-file "$WORK_DIR/.api_key")
+fi
+
+echo "==> Starting Basalt server for ${MODEL_ALIAS} (max-context=${MAX_CONTEXT}, kv=${KV_CACHE}, fit-max-tokens=true)"
+echo "    Local Origin  : http://${BASALT_HOST}:${BASALT_PORT}"
+if [[ -n "$CUSTOM_DOMAIN" ]]; then
+  echo "    Custom Domain : https://${CUSTOM_DOMAIN} (Host-header allowlist + Bearer auth enabled)"
+  echo "    OpenAI API    : https://${CUSTOM_DOMAIN}/v1/chat/completions"
+  echo "    Anthropic API : https://${CUSTOM_DOMAIN}/v1/messages"
+else
+  echo "    OpenAI API    : http://${BASALT_HOST}:${BASALT_PORT}/v1/chat/completions"
+  echo "    Anthropic API : http://${BASALT_HOST}:${BASALT_PORT}/v1/messages"
+fi
+
+"$BASALT_DIR/bin/basalt" "${SERVE_ARGS[@]}"

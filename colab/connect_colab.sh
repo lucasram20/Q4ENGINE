@@ -12,7 +12,7 @@ set -euo pipefail
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 SESSION="q4-basalt"
 PACK_FORMAT="nvfp4"
-MAX_CONTEXT="524288"
+MAX_CONTEXT="1048576"
 PORT="8080"
 MOUNT_DRIVE=0
 TUNNEL_ONLY=0
