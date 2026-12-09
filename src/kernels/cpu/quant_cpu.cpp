@@ -28,6 +28,7 @@ namespace {
 struct CpuFeatures {
     bool avx2 = false;
     bool avx512 = false;
+    bool avx512_vnni = false;
 };
 
 CpuFeatures detect_cpu_features() {
@@ -56,11 +57,14 @@ CpuFeatures detect_cpu_features() {
     int regs7[4] = {};
     __cpuidex(regs7, 7, 0);
     const uint32_t ebx7 = static_cast<uint32_t>(regs7[1]);
+    const uint32_t ecx7 = static_cast<uint32_t>(regs7[2]);
     f.avx2 = (ebx7 & (1u << 5)) != 0;
     // MSVC /arch:AVX512 enables AVX512F, DQ, CD, BW, and VL.
     constexpr uint32_t kAvx512Mask =
         (1u << 16) | (1u << 17) | (1u << 28) | (1u << 30) | (1u << 31);
     f.avx512 = f.avx2 && xcr0_avx512 && ((ebx7 & kAvx512Mask) == kAvx512Mask);
+    // AVX512_VNNI is CPUID leaf 7 subleaf 0 ECX bit 11.
+    f.avx512_vnni = f.avx512 && ((ecx7 & (1u << 11)) != 0);
 #elif defined(__x86_64__) || defined(__i386__)
     unsigned int eax = 0, ebx = 0, ecx = 0, edx = 0;
     if (!__get_cpuid(0, &eax, &ebx, &ecx, &edx) || eax < 7) {
@@ -88,6 +92,7 @@ CpuFeatures detect_cpu_features() {
     constexpr uint32_t kAvx512Mask =
         (1u << 16) | (1u << 17) | (1u << 28) | (1u << 30) | (1u << 31);
     f.avx512 = f.avx2 && xcr0_avx512 && ((ebx & kAvx512Mask) == kAvx512Mask);
+    f.avx512_vnni = f.avx512 && ((ecx & (1u << 11)) != 0);
 #endif
     return f;
 }
@@ -220,6 +225,66 @@ double dot_blocked_scalar(const void* w_row, const float* x, int cols, DequantFn
     return acc;
 }
 
+inline void quantize_block_q8_k_scalar(const float* x256, BlockQ8_K& dst) {
+    float amax = 0.0f;
+    for (int i = 0; i < 256; ++i) {
+        const float ax = std::fabs(x256[i]);
+        if (ax > amax) {
+            amax = ax;
+        }
+    }
+    if (!(amax > 0.0f) || !std::isfinite(amax)) {
+        dst.d = 0.0f;
+        std::memset(dst.qs, 0, sizeof(dst.qs));
+        std::memset(dst.bsums, 0, sizeof(dst.bsums));
+        return;
+    }
+    dst.d = amax / 127.0f;
+    const float id = 127.0f / amax;
+    for (int s = 0; s < 16; ++s) {
+        int bsum = 0;
+        for (int j = 0; j < 16; ++j) {
+            const int idx = s * 16 + j;
+            int q = static_cast<int>(std::nearbyint(x256[idx] * id));
+            if (q > 127) {
+                q = 127;
+            } else if (q < -127) {
+                q = -127;
+            }
+            dst.qs[idx] = static_cast<int8_t>(q);
+            bsum += q;
+        }
+        dst.bsums[s] = static_cast<int16_t>(bsum);
+    }
+}
+
+void scalar_gemm_range(GGMLType type, const uint8_t* base, size_t rb,
+                       int r_begin, int r_end, int cols,
+                       const float* X, int n_tokens, float* Y, int y_stride) {
+    for (int tok = 0; tok < n_tokens; ++tok) {
+        const float* xt = X + static_cast<size_t>(tok) * cols;
+        float* yt = Y + static_cast<size_t>(tok) * y_stride;
+        for (int r = r_begin; r < r_end; ++r) {
+            yt[r] = dot_row_scalar(type, base + static_cast<size_t>(r) * rb, xt, cols);
+        }
+    }
+}
+
+void scalar_gemm_dual_range(GGMLType t_gate, const uint8_t* base_g, size_t rb_g,
+                            GGMLType t_up, const uint8_t* base_u, size_t rb_u,
+                            int r_begin, int r_end, int cols,
+                            const float* X, int n_tokens, float* Y_swiglu, int y_stride) {
+    for (int tok = 0; tok < n_tokens; ++tok) {
+        const float* xt = X + static_cast<size_t>(tok) * cols;
+        float* yt = Y_swiglu + static_cast<size_t>(tok) * y_stride;
+        for (int r = r_begin; r < r_end; ++r) {
+            const float g = dot_row_scalar(t_gate, base_g + static_cast<size_t>(r) * rb_g, xt, cols);
+            const float u = dot_row_scalar(t_up, base_u + static_cast<size_t>(r) * rb_u, xt, cols);
+            yt[r] = detail::silu_f32(g) * u;
+        }
+    }
+}
+
 // -----------------------------------------------------------------------------
 // AVX2 + FMA + F16C fallback kernels (compiled cleanly without /arch:AVX512)
 // -----------------------------------------------------------------------------
@@ -241,111 +306,146 @@ inline float fp16_to_fp32_f16c(uint16_t h) {
     return _mm_cvtss_f32(_mm_cvtph_ps(_mm_cvtsi32_si128(static_cast<int>(h))));
 }
 
-template <int kRows>
-void avx2_f32_rows(const uint8_t* const row_ptrs[kRows], const float* x, int cols, float out[kRows]) {
-    __m256 acc[kRows];
-    float tail[kRows];
+template <int kRows, int kTokens>
+void avx2_f32_tile(const uint8_t* const row_ptrs[kRows], const float* const x_ptrs[kTokens], int cols, float out[kRows][4]) {
+    __m256 acc[kRows][kTokens];
+    float tail[kRows][kTokens];
     for (int r = 0; r < kRows; ++r) {
-        acc[r] = _mm256_setzero_ps();
-        tail[r] = 0.0f;
+        for (int t = 0; t < kTokens; ++t) {
+            acc[r][t] = _mm256_setzero_ps();
+            tail[r][t] = 0.0f;
+        }
     }
     int c = 0;
     for (; c + 8 <= cols; c += 8) {
-        const __m256 vx = _mm256_loadu_ps(x + c);
+        __m256 vx[kTokens];
+        for (int t = 0; t < kTokens; ++t) {
+            vx[t] = _mm256_loadu_ps(x_ptrs[t] + c);
+        }
         for (int r = 0; r < kRows; ++r) {
-            const float* wp = reinterpret_cast<const float*>(row_ptrs[r]) + c;
-            acc[r] = _mm256_fmadd_ps(_mm256_loadu_ps(wp), vx, acc[r]);
+            const __m256 vw = _mm256_loadu_ps(reinterpret_cast<const float*>(row_ptrs[r]) + c);
+            for (int t = 0; t < kTokens; ++t) {
+                acc[r][t] = _mm256_fmadd_ps(vw, vx[t], acc[r][t]);
+            }
         }
     }
     for (; c < cols; ++c) {
-        const float xv = x[c];
         for (int r = 0; r < kRows; ++r) {
-            const float* wp = reinterpret_cast<const float*>(row_ptrs[r]);
-            tail[r] += wp[c] * xv;
+            const float wv = reinterpret_cast<const float*>(row_ptrs[r])[c];
+            for (int t = 0; t < kTokens; ++t) {
+                tail[r][t] += wv * x_ptrs[t][c];
+            }
         }
     }
     for (int r = 0; r < kRows; ++r) {
-        out[r] = hsum256_ps(acc[r]) + tail[r];
+        for (int t = 0; t < kTokens; ++t) {
+            out[r][t] = hsum256_ps(acc[r][t]) + tail[r][t];
+        }
     }
 }
 
-template <int kRows>
-void avx2_f16_rows(const uint8_t* const row_ptrs[kRows], const float* x, int cols, float out[kRows]) {
-    __m256 acc[kRows];
-    float tail[kRows];
+template <int kRows, int kTokens>
+void avx2_f16_tile(const uint8_t* const row_ptrs[kRows], const float* const x_ptrs[kTokens], int cols, float out[kRows][4]) {
+    __m256 acc[kRows][kTokens];
+    float tail[kRows][kTokens];
     for (int r = 0; r < kRows; ++r) {
-        acc[r] = _mm256_setzero_ps();
-        tail[r] = 0.0f;
+        for (int t = 0; t < kTokens; ++t) {
+            acc[r][t] = _mm256_setzero_ps();
+            tail[r][t] = 0.0f;
+        }
     }
     int c = 0;
     for (; c + 8 <= cols; c += 8) {
-        const __m256 vx = _mm256_loadu_ps(x + c);
+        __m256 vx[kTokens];
+        for (int t = 0; t < kTokens; ++t) {
+            vx[t] = _mm256_loadu_ps(x_ptrs[t] + c);
+        }
+        for (int r = 0; r < kRows; ++r) {
+            const uint16_t* wp = reinterpret_cast<const uint16_t*>(row_ptrs[r]) + c;
+            const __m256 vw = _mm256_cvtph_ps(_mm_loadu_si128(reinterpret_cast<const __m128i*>(wp)));
+            for (int t = 0; t < kTokens; ++t) {
+                acc[r][t] = _mm256_fmadd_ps(vw, vx[t], acc[r][t]);
+            }
+        }
+    }
+    for (; c < cols; ++c) {
+        for (int r = 0; r < kRows; ++r) {
+            const float wv = fp16_to_fp32_f16c(reinterpret_cast<const uint16_t*>(row_ptrs[r])[c]);
+            for (int t = 0; t < kTokens; ++t) {
+                tail[r][t] += wv * x_ptrs[t][c];
+            }
+        }
+    }
+    for (int r = 0; r < kRows; ++r) {
+        for (int t = 0; t < kTokens; ++t) {
+            out[r][t] = hsum256_ps(acc[r][t]) + tail[r][t];
+        }
+    }
+}
+
+template <int kRows, int kTokens>
+void avx2_bf16_tile(const uint8_t* const row_ptrs[kRows], const float* const x_ptrs[kTokens], int cols, float out[kRows][4]) {
+    __m256 acc[kRows][kTokens];
+    float tail[kRows][kTokens];
+    for (int r = 0; r < kRows; ++r) {
+        for (int t = 0; t < kTokens; ++t) {
+            acc[r][t] = _mm256_setzero_ps();
+            tail[r][t] = 0.0f;
+        }
+    }
+    int c = 0;
+    for (; c + 8 <= cols; c += 8) {
+        __m256 vx[kTokens];
+        for (int t = 0; t < kTokens; ++t) {
+            vx[t] = _mm256_loadu_ps(x_ptrs[t] + c);
+        }
         for (int r = 0; r < kRows; ++r) {
             const uint16_t* wp = reinterpret_cast<const uint16_t*>(row_ptrs[r]) + c;
             const __m128i h = _mm_loadu_si128(reinterpret_cast<const __m128i*>(wp));
-            acc[r] = _mm256_fmadd_ps(_mm256_cvtph_ps(h), vx, acc[r]);
+            const __m256 vw = _mm256_castsi256_ps(_mm256_slli_epi32(_mm256_cvtepu16_epi32(h), 16));
+            for (int t = 0; t < kTokens; ++t) {
+                acc[r][t] = _mm256_fmadd_ps(vw, vx[t], acc[r][t]);
+            }
         }
     }
     for (; c < cols; ++c) {
-        const float xv = x[c];
         for (int r = 0; r < kRows; ++r) {
-            const uint16_t* wp = reinterpret_cast<const uint16_t*>(row_ptrs[r]);
-            tail[r] += fp16_to_fp32_f16c(wp[c]) * xv;
+            const float wv = bf16_to_fp32(reinterpret_cast<const uint16_t*>(row_ptrs[r])[c]);
+            for (int t = 0; t < kTokens; ++t) {
+                tail[r][t] += wv * x_ptrs[t][c];
+            }
         }
     }
     for (int r = 0; r < kRows; ++r) {
-        out[r] = hsum256_ps(acc[r]) + tail[r];
+        for (int t = 0; t < kTokens; ++t) {
+            out[r][t] = hsum256_ps(acc[r][t]) + tail[r][t];
+        }
     }
 }
 
-template <int kRows>
-void avx2_bf16_rows(const uint8_t* const row_ptrs[kRows], const float* x, int cols, float out[kRows]) {
-    __m256 acc[kRows];
-    float tail[kRows];
-    for (int r = 0; r < kRows; ++r) {
-        acc[r] = _mm256_setzero_ps();
-        tail[r] = 0.0f;
-    }
-    int c = 0;
-    for (; c + 8 <= cols; c += 8) {
-        const __m256 vx = _mm256_loadu_ps(x + c);
-        for (int r = 0; r < kRows; ++r) {
-            const uint16_t* wp = reinterpret_cast<const uint16_t*>(row_ptrs[r]) + c;
-            const __m128i h = _mm_loadu_si128(reinterpret_cast<const __m128i*>(wp));
-            const __m256 w = _mm256_castsi256_ps(_mm256_slli_epi32(_mm256_cvtepu16_epi32(h), 16));
-            acc[r] = _mm256_fmadd_ps(w, vx, acc[r]);
-        }
-    }
-    for (; c < cols; ++c) {
-        const float xv = x[c];
-        for (int r = 0; r < kRows; ++r) {
-            const uint16_t* wp = reinterpret_cast<const uint16_t*>(row_ptrs[r]);
-            tail[r] += bf16_to_fp32(wp[c]) * xv;
-        }
-    }
-    for (int r = 0; r < kRows; ++r) {
-        out[r] = hsum256_ps(acc[r]) + tail[r];
-    }
-}
-
-template <int kRows>
-void avx2_q4_0_rows(const uint8_t* const row_ptrs[kRows], const float* x, int cols, float out[kRows]) {
+template <int kRows, int kTokens>
+void avx2_q4_0_tile(const uint8_t* const row_ptrs[kRows], const float* const x_ptrs[kTokens], int cols, float out[kRows][4]) {
     const int nb = cols / 32;
     const __m256i mask0f = _mm256_set1_epi32(0x0F);
     const __m256i eight = _mm256_set1_epi32(8);
-    __m256 acc[kRows];
+    __m256 acc[kRows][kTokens];
     for (int r = 0; r < kRows; ++r) {
-        acc[r] = _mm256_setzero_ps();
+        for (int t = 0; t < kTokens; ++t) {
+            acc[r][t] = _mm256_setzero_ps();
+        }
     }
     for (int b = 0; b < nb; ++b) {
-        const float* xp = x + static_cast<size_t>(b) * 32;
-        const __m256 x0 = _mm256_loadu_ps(xp + 0);
-        const __m256 x1 = _mm256_loadu_ps(xp + 8);
-        const __m256 x2 = _mm256_loadu_ps(xp + 16);
-        const __m256 x3 = _mm256_loadu_ps(xp + 24);
+        __m256 x0[kTokens], x1[kTokens], x2[kTokens], x3[kTokens];
+        for (int t = 0; t < kTokens; ++t) {
+            const float* xp = x_ptrs[t] + static_cast<size_t>(b) * 32;
+            x0[t] = _mm256_loadu_ps(xp + 0);
+            x1[t] = _mm256_loadu_ps(xp + 8);
+            x2[t] = _mm256_loadu_ps(xp + 16);
+            x3[t] = _mm256_loadu_ps(xp + 24);
+        }
         for (int r = 0; r < kRows; ++r) {
             const auto& blk = reinterpret_cast<const BlockQ4_0*>(row_ptrs[r])[b];
-            const float d = fp16_to_fp32_f16c(blk.d);
+            const __m256 vd = _mm256_set1_ps(fp16_to_fp32_f16c(blk.d));
             const __m128i q_lo = _mm_loadl_epi64(reinterpret_cast<const __m128i*>(blk.qs + 0));
             const __m128i q_hi = _mm_loadl_epi64(reinterpret_cast<const __m128i*>(blk.qs + 8));
             const __m256i b0 = _mm256_cvtepu8_epi32(q_lo);
@@ -354,34 +454,43 @@ void avx2_q4_0_rows(const uint8_t* const row_ptrs[kRows], const float* x, int co
             const __m256 lo1 = _mm256_cvtepi32_ps(_mm256_sub_epi32(_mm256_and_si256(b1, mask0f), eight));
             const __m256 hi0 = _mm256_cvtepi32_ps(_mm256_sub_epi32(_mm256_srli_epi32(b0, 4), eight));
             const __m256 hi1 = _mm256_cvtepi32_ps(_mm256_sub_epi32(_mm256_srli_epi32(b1, 4), eight));
-            __m256 p = _mm256_mul_ps(lo0, x0);
-            p = _mm256_fmadd_ps(lo1, x1, p);
-            p = _mm256_fmadd_ps(hi0, x2, p);
-            p = _mm256_fmadd_ps(hi1, x3, p);
-            acc[r] = _mm256_fmadd_ps(_mm256_set1_ps(d), p, acc[r]);
+            for (int t = 0; t < kTokens; ++t) {
+                __m256 p = _mm256_mul_ps(lo0, x0[t]);
+                p = _mm256_fmadd_ps(lo1, x1[t], p);
+                p = _mm256_fmadd_ps(hi0, x2[t], p);
+                p = _mm256_fmadd_ps(hi1, x3[t], p);
+                acc[r][t] = _mm256_fmadd_ps(vd, p, acc[r][t]);
+            }
         }
     }
     for (int r = 0; r < kRows; ++r) {
-        out[r] = hsum256_ps(acc[r]);
+        for (int t = 0; t < kTokens; ++t) {
+            out[r][t] = hsum256_ps(acc[r][t]);
+        }
     }
 }
 
-template <int kRows>
-void avx2_q8_0_rows(const uint8_t* const row_ptrs[kRows], const float* x, int cols, float out[kRows]) {
+template <int kRows, int kTokens>
+void avx2_q8_0_tile(const uint8_t* const row_ptrs[kRows], const float* const x_ptrs[kTokens], int cols, float out[kRows][4]) {
     const int nb = cols / 32;
-    __m256 acc[kRows];
+    __m256 acc[kRows][kTokens];
     for (int r = 0; r < kRows; ++r) {
-        acc[r] = _mm256_setzero_ps();
+        for (int t = 0; t < kTokens; ++t) {
+            acc[r][t] = _mm256_setzero_ps();
+        }
     }
     for (int b = 0; b < nb; ++b) {
-        const float* xp = x + static_cast<size_t>(b) * 32;
-        const __m256 x0 = _mm256_loadu_ps(xp + 0);
-        const __m256 x1 = _mm256_loadu_ps(xp + 8);
-        const __m256 x2 = _mm256_loadu_ps(xp + 16);
-        const __m256 x3 = _mm256_loadu_ps(xp + 24);
+        __m256 x0[kTokens], x1[kTokens], x2[kTokens], x3[kTokens];
+        for (int t = 0; t < kTokens; ++t) {
+            const float* xp = x_ptrs[t] + static_cast<size_t>(b) * 32;
+            x0[t] = _mm256_loadu_ps(xp + 0);
+            x1[t] = _mm256_loadu_ps(xp + 8);
+            x2[t] = _mm256_loadu_ps(xp + 16);
+            x3[t] = _mm256_loadu_ps(xp + 24);
+        }
         for (int r = 0; r < kRows; ++r) {
             const auto& blk = reinterpret_cast<const BlockQ8_0*>(row_ptrs[r])[b];
-            const float d = fp16_to_fp32_f16c(blk.d);
+            const __m256 vd = _mm256_set1_ps(fp16_to_fp32_f16c(blk.d));
             const __m256 w0 = _mm256_cvtepi32_ps(
                 _mm256_cvtepi8_epi32(_mm_loadl_epi64(reinterpret_cast<const __m128i*>(blk.qs + 0))));
             const __m256 w1 = _mm256_cvtepi32_ps(
@@ -390,39 +499,48 @@ void avx2_q8_0_rows(const uint8_t* const row_ptrs[kRows], const float* x, int co
                 _mm256_cvtepi8_epi32(_mm_loadl_epi64(reinterpret_cast<const __m128i*>(blk.qs + 16))));
             const __m256 w3 = _mm256_cvtepi32_ps(
                 _mm256_cvtepi8_epi32(_mm_loadl_epi64(reinterpret_cast<const __m128i*>(blk.qs + 24))));
-            __m256 p = _mm256_mul_ps(w0, x0);
-            p = _mm256_fmadd_ps(w1, x1, p);
-            p = _mm256_fmadd_ps(w2, x2, p);
-            p = _mm256_fmadd_ps(w3, x3, p);
-            acc[r] = _mm256_fmadd_ps(_mm256_set1_ps(d), p, acc[r]);
+            for (int t = 0; t < kTokens; ++t) {
+                __m256 p = _mm256_mul_ps(w0, x0[t]);
+                p = _mm256_fmadd_ps(w1, x1[t], p);
+                p = _mm256_fmadd_ps(w2, x2[t], p);
+                p = _mm256_fmadd_ps(w3, x3[t], p);
+                acc[r][t] = _mm256_fmadd_ps(vd, p, acc[r][t]);
+            }
         }
     }
     for (int r = 0; r < kRows; ++r) {
-        out[r] = hsum256_ps(acc[r]);
+        for (int t = 0; t < kTokens; ++t) {
+            out[r][t] = hsum256_ps(acc[r][t]);
+        }
     }
 }
 
-template <int kRows>
-void avx2_q4_k_rows(const uint8_t* const row_ptrs[kRows], const float* x, int cols, float out[kRows]) {
+template <int kRows, int kTokens>
+void avx2_q4_k_tile(const uint8_t* const row_ptrs[kRows], const float* const x_ptrs[kTokens], int cols, float out[kRows][4]) {
     const int nb = cols / 256;
     const __m256i mask0f = _mm256_set1_epi32(0x0F);
-    __m256 acc[kRows];
+    __m256 acc[kRows][kTokens];
     for (int r = 0; r < kRows; ++r) {
-        acc[r] = _mm256_setzero_ps();
+        for (int t = 0; t < kTokens; ++t) {
+            acc[r][t] = _mm256_setzero_ps();
+        }
     }
 
     for (int b = 0; b < nb; ++b) {
-        const float* xp_blk = x + static_cast<size_t>(b) * 256;
         for (int c = 0; c < 4; ++c) {
-            const float* xp = xp_blk + static_cast<size_t>(c) * 64;
-            const __m256 x0 = _mm256_loadu_ps(xp + 0);
-            const __m256 x1 = _mm256_loadu_ps(xp + 8);
-            const __m256 x2 = _mm256_loadu_ps(xp + 16);
-            const __m256 x3 = _mm256_loadu_ps(xp + 24);
-            const __m256 x4 = _mm256_loadu_ps(xp + 32);
-            const __m256 x5 = _mm256_loadu_ps(xp + 40);
-            const __m256 x6 = _mm256_loadu_ps(xp + 48);
-            const __m256 x7 = _mm256_loadu_ps(xp + 56);
+            __m256 x0[kTokens], x1[kTokens], x2[kTokens], x3[kTokens];
+            __m256 x4[kTokens], x5[kTokens], x6[kTokens], x7[kTokens];
+            for (int t = 0; t < kTokens; ++t) {
+                const float* xp = x_ptrs[t] + static_cast<size_t>(b) * 256 + static_cast<size_t>(c) * 64;
+                x0[t] = _mm256_loadu_ps(xp + 0);
+                x1[t] = _mm256_loadu_ps(xp + 8);
+                x2[t] = _mm256_loadu_ps(xp + 16);
+                x3[t] = _mm256_loadu_ps(xp + 24);
+                x4[t] = _mm256_loadu_ps(xp + 32);
+                x5[t] = _mm256_loadu_ps(xp + 40);
+                x6[t] = _mm256_loadu_ps(xp + 48);
+                x7[t] = _mm256_loadu_ps(xp + 56);
+            }
             const int is = 2 * c;
 
             for (int r = 0; r < kRows; ++r) {
@@ -453,53 +571,63 @@ void avx2_q4_k_rows(const uint8_t* const row_ptrs[kRows], const float* x, int co
                 const __m256 w6 = _mm256_fmadd_ps(vd2, _mm256_cvtepi32_ps(_mm256_srli_epi32(b2, 4)), vnm2);
                 const __m256 w7 = _mm256_fmadd_ps(vd2, _mm256_cvtepi32_ps(_mm256_srli_epi32(b3, 4)), vnm2);
 
-                acc[r] = _mm256_fmadd_ps(w0, x0, acc[r]);
-                acc[r] = _mm256_fmadd_ps(w1, x1, acc[r]);
-                acc[r] = _mm256_fmadd_ps(w2, x2, acc[r]);
-                acc[r] = _mm256_fmadd_ps(w3, x3, acc[r]);
-                acc[r] = _mm256_fmadd_ps(w4, x4, acc[r]);
-                acc[r] = _mm256_fmadd_ps(w5, x5, acc[r]);
-                acc[r] = _mm256_fmadd_ps(w6, x6, acc[r]);
-                acc[r] = _mm256_fmadd_ps(w7, x7, acc[r]);
+                for (int t = 0; t < kTokens; ++t) {
+                    acc[r][t] = _mm256_fmadd_ps(w0, x0[t], acc[r][t]);
+                    acc[r][t] = _mm256_fmadd_ps(w1, x1[t], acc[r][t]);
+                    acc[r][t] = _mm256_fmadd_ps(w2, x2[t], acc[r][t]);
+                    acc[r][t] = _mm256_fmadd_ps(w3, x3[t], acc[r][t]);
+                    acc[r][t] = _mm256_fmadd_ps(w4, x4[t], acc[r][t]);
+                    acc[r][t] = _mm256_fmadd_ps(w5, x5[t], acc[r][t]);
+                    acc[r][t] = _mm256_fmadd_ps(w6, x6[t], acc[r][t]);
+                    acc[r][t] = _mm256_fmadd_ps(w7, x7[t], acc[r][t]);
+                }
             }
         }
     }
     for (int r = 0; r < kRows; ++r) {
-        out[r] = hsum256_ps(acc[r]);
+        for (int t = 0; t < kTokens; ++t) {
+            out[r][t] = hsum256_ps(acc[r][t]);
+        }
     }
 }
 
-template <int kRows>
-void avx2_iq3_s_rows(const uint8_t* const row_ptrs[kRows], const float* x, int cols, float out[kRows]) {
+template <int kRows, int kTokens>
+void avx2_iq3_s_tile(const uint8_t* const row_ptrs[kRows], const float* const x_ptrs[kTokens], int cols, float out[kRows][4]) {
     const int nb = cols / 256;
     const __m256i shifts = _mm256_set_epi32(24, 25, 26, 27, 28, 29, 30, 31);
     const __m256i sign_mask = _mm256_set1_epi32(static_cast<int>(0x80000000u));
-    __m256 acc[kRows];
+    __m256 acc[kRows][kTokens];
     for (int r = 0; r < kRows; ++r) {
-        acc[r] = _mm256_setzero_ps();
+        for (int t = 0; t < kTokens; ++t) {
+            acc[r][t] = _mm256_setzero_ps();
+        }
     }
 
     for (int b = 0; b < nb; ++b) {
-        const float* xp_blk = x + static_cast<size_t>(b) * 256;
         for (int sub = 0; sub < 8; ++sub) {
-            const float* xp = xp_blk + static_cast<size_t>(sub) * 32;
-            const __m256 x0 = _mm256_loadu_ps(xp + 0);
-            const __m256 x1 = _mm256_loadu_ps(xp + 8);
-            const __m256 x2 = _mm256_loadu_ps(xp + 16);
-            const __m256 x3 = _mm256_loadu_ps(xp + 24);
-            const __m256 xs[4] = {x0, x1, x2, x3};
+            __m256 xs[kTokens][4];
+            for (int t = 0; t < kTokens; ++t) {
+                const float* xp = x_ptrs[t] + static_cast<size_t>(b) * 256 + static_cast<size_t>(sub) * 32;
+                xs[t][0] = _mm256_loadu_ps(xp + 0);
+                xs[t][1] = _mm256_loadu_ps(xp + 8);
+                xs[t][2] = _mm256_loadu_ps(xp + 16);
+                xs[t][3] = _mm256_loadu_ps(xp + 24);
+            }
 
             for (int r = 0; r < kRows; ++r) {
                 const auto& blk = reinterpret_cast<const BlockIQ3_S*>(row_ptrs[r])[b];
                 const float d = fp16_to_fp32_f16c(blk.d);
                 const uint8_t sc_byte = blk.scales[sub / 2];
                 const int sc_nib = (sub & 1) ? (sc_byte >> 4) : (sc_byte & 0x0F);
-                const float db = d * static_cast<float>(1 + 2 * sc_nib);
+                const __m256 vdb = _mm256_set1_ps(d * static_cast<float>(1 + 2 * sc_nib));
                 const uint8_t qh_byte = blk.qh[sub];
                 const uint8_t* qs = blk.qs + static_cast<size_t>(sub) * 8;
                 const uint8_t* signs = blk.signs + static_cast<size_t>(sub) * 4;
 
-                __m256 p = _mm256_setzero_ps();
+                __m256 p[kTokens];
+                for (int t = 0; t < kTokens; ++t) {
+                    p[t] = _mm256_setzero_ps();
+                }
                 for (int l = 0; l < 4; ++l) {
                     const uint32_t g1 = kIQ3SGrid[qs[2 * l + 0] | ((static_cast<uint32_t>(qh_byte) << (8 - 2 * l)) & 256u)];
                     const uint32_t g2 = kIQ3SGrid[qs[2 * l + 1] | ((static_cast<uint32_t>(qh_byte) << (7 - 2 * l)) & 256u)];
@@ -508,41 +636,51 @@ void avx2_iq3_s_rows(const uint8_t* const row_ptrs[kRows], const float* x, int c
                     const __m256i sb = _mm256_set1_epi32(static_cast<int>(signs[l]));
                     const __m256i sbit = _mm256_and_si256(_mm256_sllv_epi32(sb, shifts), sign_mask);
                     const __m256 w = _mm256_xor_ps(w_mag, _mm256_castsi256_ps(sbit));
-                    p = _mm256_fmadd_ps(w, xs[l], p);
+                    for (int t = 0; t < kTokens; ++t) {
+                        p[t] = _mm256_fmadd_ps(w, xs[t][l], p[t]);
+                    }
                 }
-                acc[r] = _mm256_fmadd_ps(_mm256_set1_ps(db), p, acc[r]);
+                for (int t = 0; t < kTokens; ++t) {
+                    acc[r][t] = _mm256_fmadd_ps(vdb, p[t], acc[r][t]);
+                }
             }
         }
     }
     for (int r = 0; r < kRows; ++r) {
-        out[r] = hsum256_ps(acc[r]);
+        for (int t = 0; t < kTokens; ++t) {
+            out[r][t] = hsum256_ps(acc[r][t]);
+        }
     }
 }
 
-template <int kRows>
-void avx2_iq4_xs_rows(const uint8_t* const row_ptrs[kRows], const float* x, int cols, float out[kRows]) {
+template <int kRows, int kTokens>
+void avx2_iq4_xs_tile(const uint8_t* const row_ptrs[kRows], const float* const x_ptrs[kTokens], int cols, float out[kRows][4]) {
     const int nb = cols / 256;
     const __m128i lut128 = _mm_loadu_si128(reinterpret_cast<const __m128i*>(kIQ4NLValues));
     const __m128i mask0f = _mm_set1_epi8(0x0F);
-    __m256 acc[kRows];
+    __m256 acc[kRows][kTokens];
     for (int r = 0; r < kRows; ++r) {
-        acc[r] = _mm256_setzero_ps();
+        for (int t = 0; t < kTokens; ++t) {
+            acc[r][t] = _mm256_setzero_ps();
+        }
     }
 
     for (int b = 0; b < nb; ++b) {
-        const float* xp_blk = x + static_cast<size_t>(b) * 256;
         for (int ib = 0; ib < 8; ++ib) {
-            const float* xp = xp_blk + static_cast<size_t>(ib) * 32;
-            const __m256 x0 = _mm256_loadu_ps(xp + 0);
-            const __m256 x1 = _mm256_loadu_ps(xp + 8);
-            const __m256 x2 = _mm256_loadu_ps(xp + 16);
-            const __m256 x3 = _mm256_loadu_ps(xp + 24);
+            __m256 x0[kTokens], x1[kTokens], x2[kTokens], x3[kTokens];
+            for (int t = 0; t < kTokens; ++t) {
+                const float* xp = x_ptrs[t] + static_cast<size_t>(b) * 256 + static_cast<size_t>(ib) * 32;
+                x0[t] = _mm256_loadu_ps(xp + 0);
+                x1[t] = _mm256_loadu_ps(xp + 8);
+                x2[t] = _mm256_loadu_ps(xp + 16);
+                x3[t] = _mm256_loadu_ps(xp + 24);
+            }
             for (int r = 0; r < kRows; ++r) {
                 const auto& blk = reinterpret_cast<const BlockIQ4_XS*>(row_ptrs[r])[b];
                 const float d = fp16_to_fp32_f16c(blk.d);
                 const int ls = ((blk.scales_l[ib / 2] >> (4 * (ib % 2))) & 0x0F) |
                                (((blk.scales_h >> (2 * ib)) & 3) << 4);
-                const float dl = d * static_cast<float>(ls - 32);
+                const __m256 vdl = _mm256_set1_ps(d * static_cast<float>(ls - 32));
 
                 const __m128i raw = _mm_loadu_si128(reinterpret_cast<const __m128i*>(blk.qs + static_cast<size_t>(ib) * 16));
                 const __m128i lo_idx = _mm_and_si128(raw, mask0f);
@@ -555,40 +693,47 @@ void avx2_iq4_xs_rows(const uint8_t* const row_ptrs[kRows], const float* x, int 
                 const __m256 w2 = _mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(hi_i8));
                 const __m256 w3 = _mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(_mm_srli_si128(hi_i8, 8)));
 
-                __m256 p = _mm256_mul_ps(w0, x0);
-                p = _mm256_fmadd_ps(w1, x1, p);
-                p = _mm256_fmadd_ps(w2, x2, p);
-                p = _mm256_fmadd_ps(w3, x3, p);
-                acc[r] = _mm256_fmadd_ps(_mm256_set1_ps(dl), p, acc[r]);
+                for (int t = 0; t < kTokens; ++t) {
+                    __m256 p = _mm256_mul_ps(w0, x0[t]);
+                    p = _mm256_fmadd_ps(w1, x1[t], p);
+                    p = _mm256_fmadd_ps(w2, x2[t], p);
+                    p = _mm256_fmadd_ps(w3, x3[t], p);
+                    acc[r][t] = _mm256_fmadd_ps(vdl, p, acc[r][t]);
+                }
             }
         }
     }
     for (int r = 0; r < kRows; ++r) {
-        out[r] = hsum256_ps(acc[r]);
+        for (int t = 0; t < kTokens; ++t) {
+            out[r][t] = hsum256_ps(acc[r][t]);
+        }
     }
 }
 
-template <int kRows>
-void avx2_dispatch_rows(GGMLType type, const uint8_t* const row_ptrs[kRows], const float* x, int cols, float out[kRows]) {
+template <int kRows, int kTokens>
+void avx2_dispatch_tile(GGMLType type, const uint8_t* const row_ptrs[kRows], const float* const x_ptrs[kTokens], int cols, float out[kRows][4]) {
     switch (type) {
-        case GGMLType::F32:    avx2_f32_rows<kRows>(row_ptrs, x, cols, out); break;
-        case GGMLType::F16:    avx2_f16_rows<kRows>(row_ptrs, x, cols, out); break;
-        case GGMLType::BF16:   avx2_bf16_rows<kRows>(row_ptrs, x, cols, out); break;
-        case GGMLType::Q4_0:   avx2_q4_0_rows<kRows>(row_ptrs, x, cols, out); break;
-        case GGMLType::Q8_0:   avx2_q8_0_rows<kRows>(row_ptrs, x, cols, out); break;
-        case GGMLType::Q4_K:   avx2_q4_k_rows<kRows>(row_ptrs, x, cols, out); break;
-        case GGMLType::IQ3_S:  avx2_iq3_s_rows<kRows>(row_ptrs, x, cols, out); break;
-        case GGMLType::IQ4_XS: avx2_iq4_xs_rows<kRows>(row_ptrs, x, cols, out); break;
+        case GGMLType::F32:    avx2_f32_tile<kRows, kTokens>(row_ptrs, x_ptrs, cols, out); break;
+        case GGMLType::F16:    avx2_f16_tile<kRows, kTokens>(row_ptrs, x_ptrs, cols, out); break;
+        case GGMLType::BF16:   avx2_bf16_tile<kRows, kTokens>(row_ptrs, x_ptrs, cols, out); break;
+        case GGMLType::Q4_0:   avx2_q4_0_tile<kRows, kTokens>(row_ptrs, x_ptrs, cols, out); break;
+        case GGMLType::Q8_0:   avx2_q8_0_tile<kRows, kTokens>(row_ptrs, x_ptrs, cols, out); break;
+        case GGMLType::Q4_K:   avx2_q4_k_tile<kRows, kTokens>(row_ptrs, x_ptrs, cols, out); break;
+        case GGMLType::IQ3_S:  avx2_iq3_s_tile<kRows, kTokens>(row_ptrs, x_ptrs, cols, out); break;
+        case GGMLType::IQ4_XS: avx2_iq4_xs_tile<kRows, kTokens>(row_ptrs, x_ptrs, cols, out); break;
         default:
             for (int r = 0; r < kRows; ++r) {
-                out[r] = 0.0f;
+                for (int t = 0; t < kTokens; ++t) {
+                    out[r][t] = 0.0f;
+                }
             }
             break;
     }
 }
 
-void avx2_gemv_range(GGMLType type, const uint8_t* base, size_t rb, int r_begin, int r_end,
-                     int cols, const float* x, float* y) {
+template <int kTokens>
+void avx2_gemm_chunk_tokens(GGMLType type, const uint8_t* base, size_t rb, int r_begin, int r_end,
+                            int cols, const float* const x_ptrs[kTokens], float* y_base, int y_stride) {
     int r = r_begin;
     for (; r + 4 <= r_end; r += 4) {
         const uint8_t* ptrs[4] = {
@@ -597,59 +742,114 @@ void avx2_gemv_range(GGMLType type, const uint8_t* base, size_t rb, int r_begin,
             base + static_cast<size_t>(r + 2) * rb,
             base + static_cast<size_t>(r + 3) * rb,
         };
-        float out[4];
-        avx2_dispatch_rows<4>(type, ptrs, x, cols, out);
-        y[r + 0] = out[0];
-        y[r + 1] = out[1];
-        y[r + 2] = out[2];
-        y[r + 3] = out[3];
+        float out[4][4];
+        avx2_dispatch_tile<4, kTokens>(type, ptrs, x_ptrs, cols, out);
+        for (int t = 0; t < kTokens; ++t) {
+            float* dst = y_base + static_cast<size_t>(t) * y_stride + r;
+            dst[0] = out[0][t];
+            dst[1] = out[1][t];
+            dst[2] = out[2][t];
+            dst[3] = out[3][t];
+        }
     }
     for (; r < r_end; ++r) {
         const uint8_t* ptrs[1] = {base + static_cast<size_t>(r) * rb};
-        float out[1] = {0.0f};
-        avx2_dispatch_rows<1>(type, ptrs, x, cols, out);
-        y[r] = out[0];
+        float out[1][4];
+        avx2_dispatch_tile<1, kTokens>(type, ptrs, x_ptrs, cols, out);
+        for (int t = 0; t < kTokens; ++t) {
+            y_base[static_cast<size_t>(t) * y_stride + r] = out[0][t];
+        }
+    }
+}
+
+template <int kTokens>
+void avx2_gemm_dual_chunk_tokens(GGMLType t_gate, const uint8_t* base_g, size_t rb_g,
+                                 GGMLType t_up, const uint8_t* base_u, size_t rb_u,
+                                 int r_begin, int r_end, int cols,
+                                 const float* const x_ptrs[kTokens], float* y_base, int y_stride) {
+    int r = r_begin;
+    for (; r + 4 <= r_end; r += 4) {
+        const uint8_t* ptrs_g[4] = {
+            base_g + static_cast<size_t>(r + 0) * rb_g,
+            base_g + static_cast<size_t>(r + 1) * rb_g,
+            base_g + static_cast<size_t>(r + 2) * rb_g,
+            base_g + static_cast<size_t>(r + 3) * rb_g,
+        };
+        const uint8_t* ptrs_u[4] = {
+            base_u + static_cast<size_t>(r + 0) * rb_u,
+            base_u + static_cast<size_t>(r + 1) * rb_u,
+            base_u + static_cast<size_t>(r + 2) * rb_u,
+            base_u + static_cast<size_t>(r + 3) * rb_u,
+        };
+        float g_out[4][4];
+        float u_out[4][4];
+        avx2_dispatch_tile<4, kTokens>(t_gate, ptrs_g, x_ptrs, cols, g_out);
+        avx2_dispatch_tile<4, kTokens>(t_up, ptrs_u, x_ptrs, cols, u_out);
+        for (int t = 0; t < kTokens; ++t) {
+            float* dst = y_base + static_cast<size_t>(t) * y_stride + r;
+            dst[0] = detail::silu_f32(g_out[0][t]) * u_out[0][t];
+            dst[1] = detail::silu_f32(g_out[1][t]) * u_out[1][t];
+            dst[2] = detail::silu_f32(g_out[2][t]) * u_out[2][t];
+            dst[3] = detail::silu_f32(g_out[3][t]) * u_out[3][t];
+        }
+    }
+    for (; r < r_end; ++r) {
+        const uint8_t* ptrs_g[1] = {base_g + static_cast<size_t>(r) * rb_g};
+        const uint8_t* ptrs_u[1] = {base_u + static_cast<size_t>(r) * rb_u};
+        float g_out[1][4];
+        float u_out[1][4];
+        avx2_dispatch_tile<1, kTokens>(t_gate, ptrs_g, x_ptrs, cols, g_out);
+        avx2_dispatch_tile<1, kTokens>(t_up, ptrs_u, x_ptrs, cols, u_out);
+        for (int t = 0; t < kTokens; ++t) {
+            y_base[static_cast<size_t>(t) * y_stride + r] = detail::silu_f32(g_out[0][t]) * u_out[0][t];
+        }
+    }
+}
+
+void avx2_gemm_range(GGMLType type, const uint8_t* base, size_t rb, int r_begin, int r_end,
+                     int cols, const float* X, int n_tokens, float* Y, int y_stride) {
+    const int r_step = (n_tokens > 4) ? 16 : (r_end - r_begin);
+    for (int r0 = r_begin; r0 < r_end; r0 += r_step) {
+        const int r1 = std::min(r0 + r_step, r_end);
+        for (int t0 = 0; t0 < n_tokens; t0 += 4) {
+            const int m = std::min(4, n_tokens - t0);
+            const float* xp[4] = {};
+            for (int t = 0; t < m; ++t) {
+                xp[t] = X + static_cast<size_t>(t0 + t) * cols;
+            }
+            float* yb = Y + static_cast<size_t>(t0) * y_stride;
+            switch (m) {
+                case 1: avx2_gemm_chunk_tokens<1>(type, base, rb, r0, r1, cols, xp, yb, y_stride); break;
+                case 2: avx2_gemm_chunk_tokens<2>(type, base, rb, r0, r1, cols, xp, yb, y_stride); break;
+                case 3: avx2_gemm_chunk_tokens<3>(type, base, rb, r0, r1, cols, xp, yb, y_stride); break;
+                case 4: avx2_gemm_chunk_tokens<4>(type, base, rb, r0, r1, cols, xp, yb, y_stride); break;
+                default: break;
+            }
+        }
     }
     _mm256_zeroupper();
 }
 
-void avx2_gemv_dual_range(GGMLType t_gate, const uint8_t* base_g, size_t rb_g,
+void avx2_gemm_dual_range(GGMLType t_gate, const uint8_t* base_g, size_t rb_g,
                           GGMLType t_up, const uint8_t* base_u, size_t rb_u,
-                          int r_begin, int r_end, int cols, const float* x, float* y_swiglu) {
-    constexpr int kTile = 16;
-    float gate_buf[kTile];
-    float up_buf[kTile];
-    for (int r0 = r_begin; r0 < r_end; r0 += kTile) {
-        const int r1 = std::min(r0 + kTile, r_end);
-        const int count = r1 - r0;
-        if (t_gate == t_up) {
-            int r = r0;
-            for (; r + 2 <= r1; r += 2) {
-                const uint8_t* ptrs[4] = {
-                    base_g + static_cast<size_t>(r + 0) * rb_g,
-                    base_g + static_cast<size_t>(r + 1) * rb_g,
-                    base_u + static_cast<size_t>(r + 0) * rb_u,
-                    base_u + static_cast<size_t>(r + 1) * rb_u,
-                };
-                float out4[4];
-                avx2_dispatch_rows<4>(t_gate, ptrs, x, cols, out4);
-                y_swiglu[r + 0] = detail::silu_f32(out4[0]) * out4[2];
-                y_swiglu[r + 1] = detail::silu_f32(out4[1]) * out4[3];
+                          int r_begin, int r_end, int cols,
+                          const float* X, int n_tokens, float* Y_swiglu, int y_stride) {
+    const int r_step = (n_tokens > 4) ? 16 : (r_end - r_begin);
+    for (int r0 = r_begin; r0 < r_end; r0 += r_step) {
+        const int r1 = std::min(r0 + r_step, r_end);
+        for (int t0 = 0; t0 < n_tokens; t0 += 4) {
+            const int m = std::min(4, n_tokens - t0);
+            const float* xp[4] = {};
+            for (int t = 0; t < m; ++t) {
+                xp[t] = X + static_cast<size_t>(t0 + t) * cols;
             }
-            if (r < r1) {
-                const uint8_t* ptrs[2] = {
-                    base_g + static_cast<size_t>(r) * rb_g,
-                    base_u + static_cast<size_t>(r) * rb_u,
-                };
-                float out2[2];
-                avx2_dispatch_rows<2>(t_gate, ptrs, x, cols, out2);
-                y_swiglu[r] = detail::silu_f32(out2[0]) * out2[1];
-            }
-        } else {
-            avx2_gemv_range(t_gate, base_g + static_cast<size_t>(r0) * rb_g, rb_g, 0, count, cols, x, gate_buf);
-            avx2_gemv_range(t_up, base_u + static_cast<size_t>(r0) * rb_u, rb_u, 0, count, cols, x, up_buf);
-            for (int k = 0; k < count; ++k) {
-                y_swiglu[r0 + k] = detail::silu_f32(gate_buf[k]) * up_buf[k];
+            float* yb = Y_swiglu + static_cast<size_t>(t0) * y_stride;
+            switch (m) {
+                case 1: avx2_gemm_dual_chunk_tokens<1>(t_gate, base_g, rb_g, t_up, base_u, rb_u, r0, r1, cols, xp, yb, y_stride); break;
+                case 2: avx2_gemm_dual_chunk_tokens<2>(t_gate, base_g, rb_g, t_up, base_u, rb_u, r0, r1, cols, xp, yb, y_stride); break;
+                case 3: avx2_gemm_dual_chunk_tokens<3>(t_gate, base_g, rb_g, t_up, base_u, rb_u, r0, r1, cols, xp, yb, y_stride); break;
+                case 4: avx2_gemm_dual_chunk_tokens<4>(t_gate, base_g, rb_g, t_up, base_u, rb_u, r0, r1, cols, xp, yb, y_stride); break;
+                default: break;
             }
         }
     }
@@ -699,6 +899,10 @@ bool cpu_has_avx512f() {
     return cpu_features().avx512;
 }
 
+bool cpu_has_avx512_vnni() {
+    return cpu_features().avx512_vnni;
+}
+
 SimdBackend active_simd_backend() {
     const auto& f = cpu_features();
     if (f.avx512) {
@@ -708,6 +912,28 @@ SimdBackend active_simd_backend() {
         return SimdBackend::AVX2;
     }
     return SimdBackend::Scalar;
+}
+
+void quantize_row_q8_k(const float* x, BlockQ8_K* out, int cols) {
+    if (x == nullptr || out == nullptr || cols <= 0) {
+        return;
+    }
+#if defined(_M_X64) || defined(__x86_64__) || defined(_M_IX86) || defined(__i386__)
+    if (cpu_has_avx512f()) {
+        quantize_row_q8_k_avx512(x, out, cols);
+        return;
+    }
+#endif
+    const int nb_full = cols / 256;
+    for (int b = 0; b < nb_full; ++b) {
+        quantize_block_q8_k_scalar(x + static_cast<size_t>(b) * 256, out[b]);
+    }
+    const int rem = cols - nb_full * 256;
+    if (rem > 0) {
+        float tail[256] = {};
+        std::memcpy(tail, x + static_cast<size_t>(nb_full) * 256, static_cast<size_t>(rem) * sizeof(float));
+        quantize_block_q8_k_scalar(tail, out[nb_full]);
+    }
 }
 
 void dequant_row(GGMLType type, const void* src, float* dst, int cols) {
@@ -842,10 +1068,11 @@ float dot_row_avx2(GGMLType type, const void* w_row, const float* x, int cols) {
         return dot_row_scalar(type, w_row, x, cols);
     }
     const uint8_t* ptrs[1] = {static_cast<const uint8_t*>(w_row)};
-    float out[1] = {0.0f};
-    avx2_dispatch_rows<1>(type, ptrs, x, cols, out);
+    const float* xp[1] = {x};
+    float out[1][4] = {};
+    avx2_dispatch_tile<1, 1>(type, ptrs, xp, cols, out);
     _mm256_zeroupper();
-    return out[0];
+    return out[0][0];
 #else
     return dot_row_scalar(type, w_row, x, cols);
 #endif
@@ -853,81 +1080,101 @@ float dot_row_avx2(GGMLType type, const void* w_row, const float* x, int cols) {
 
 void gemv_f32_scalar(GGMLType type, const void* W, int rows, int cols, const float* x, float* y,
                      ThreadPool* pool) {
-    const size_t rb = row_bytes(type, cols);
-    if (W == nullptr || x == nullptr || y == nullptr || rows <= 0 || cols <= 0 || rb == 0) {
-        return;
-    }
-    const auto* base = static_cast<const uint8_t*>(W);
-    detail::run_row_tiles(rows, pool, [&](int r0, int r1) {
-        for (int r = r0; r < r1; ++r) {
-            y[r] = dot_row_scalar(type, base + static_cast<size_t>(r) * rb, x, cols);
-        }
-    });
+    gemm_f32_scalar(type, W, rows, cols, x, 1, y, pool);
 }
 
 void gemv_f32_avx2(GGMLType type, const void* W, int rows, int cols, const float* x, float* y,
                    ThreadPool* pool) {
-    const size_t rb = row_bytes(type, cols);
-    if (W == nullptr || x == nullptr || y == nullptr || rows <= 0 || cols <= 0 || rb == 0) {
-        return;
-    }
-#if defined(_M_X64) || defined(__x86_64__) || defined(_M_IX86) || defined(__i386__)
-    if (!cpu_has_avx2()) {
-        gemv_f32_scalar(type, W, rows, cols, x, y, pool);
-        return;
-    }
-    const auto* base = static_cast<const uint8_t*>(W);
-    detail::run_row_tiles(rows, pool, [&](int r0, int r1) {
-        avx2_gemv_range(type, base, rb, r0, r1, cols, x, y);
-    });
-#else
-    gemv_f32_scalar(type, W, rows, cols, x, y, pool);
-#endif
+    gemm_f32_avx2(type, W, rows, cols, x, 1, y, pool);
 }
 
 void gemv_dual_f32_scalar(GGMLType t_gate, const void* W_gate,
                           GGMLType t_up, const void* W_up,
                           int rows, int cols, const float* x, float* y_swiglu,
                           ThreadPool* pool) {
-    const size_t rb_g = row_bytes(t_gate, cols);
-    const size_t rb_u = row_bytes(t_up, cols);
-    if (W_gate == nullptr || W_up == nullptr || x == nullptr || y_swiglu == nullptr ||
-        rows <= 0 || cols <= 0 || rb_g == 0 || rb_u == 0) {
-        return;
-    }
-    const auto* base_g = static_cast<const uint8_t*>(W_gate);
-    const auto* base_u = static_cast<const uint8_t*>(W_up);
-    detail::run_row_tiles(rows, pool, [&](int r0, int r1) {
-        for (int r = r0; r < r1; ++r) {
-            const float g = dot_row_scalar(t_gate, base_g + static_cast<size_t>(r) * rb_g, x, cols);
-            const float u = dot_row_scalar(t_up, base_u + static_cast<size_t>(r) * rb_u, x, cols);
-            y_swiglu[r] = detail::silu_f32(g) * u;
-        }
-    });
+    gemm_dual_f32_scalar(t_gate, W_gate, t_up, W_up, rows, cols, x, 1, y_swiglu, pool);
 }
 
 void gemv_dual_f32_avx2(GGMLType t_gate, const void* W_gate,
                         GGMLType t_up, const void* W_up,
                         int rows, int cols, const float* x, float* y_swiglu,
                         ThreadPool* pool) {
-    const size_t rb_g = row_bytes(t_gate, cols);
-    const size_t rb_u = row_bytes(t_up, cols);
-    if (W_gate == nullptr || W_up == nullptr || x == nullptr || y_swiglu == nullptr ||
-        rows <= 0 || cols <= 0 || rb_g == 0 || rb_u == 0) {
+    gemm_dual_f32_avx2(t_gate, W_gate, t_up, W_up, rows, cols, x, 1, y_swiglu, pool);
+}
+
+void gemm_f32_scalar(GGMLType type, const void* W, int rows, int cols,
+                     const float* X, int n_tokens, float* Y,
+                     ThreadPool* pool) {
+    const size_t rb = row_bytes(type, cols);
+    if (W == nullptr || X == nullptr || Y == nullptr || rows <= 0 || cols <= 0 || n_tokens <= 0 || rb == 0) {
+        return;
+    }
+    const auto* base = static_cast<const uint8_t*>(W);
+    detail::run_row_tiles(rows, pool, [&](int r0, int r1) {
+        scalar_gemm_range(type, base, rb, r0, r1, cols, X, n_tokens, Y, rows);
+    });
+}
+
+void gemm_f32_avx2(GGMLType type, const void* W, int rows, int cols,
+                   const float* X, int n_tokens, float* Y,
+                   ThreadPool* pool) {
+    const size_t rb = row_bytes(type, cols);
+    if (W == nullptr || X == nullptr || Y == nullptr || rows <= 0 || cols <= 0 || n_tokens <= 0 || rb == 0) {
         return;
     }
 #if defined(_M_X64) || defined(__x86_64__) || defined(_M_IX86) || defined(__i386__)
     if (!cpu_has_avx2()) {
-        gemv_dual_f32_scalar(t_gate, W_gate, t_up, W_up, rows, cols, x, y_swiglu, pool);
+        gemm_f32_scalar(type, W, rows, cols, X, n_tokens, Y, pool);
+        return;
+    }
+    const auto* base = static_cast<const uint8_t*>(W);
+    detail::run_row_tiles(rows, pool, [&](int r0, int r1) {
+        avx2_gemm_range(type, base, rb, r0, r1, cols, X, n_tokens, Y, rows);
+    });
+#else
+    gemm_f32_scalar(type, W, rows, cols, X, n_tokens, Y, pool);
+#endif
+}
+
+void gemm_dual_f32_scalar(GGMLType t_gate, const void* W_gate,
+                          GGMLType t_up, const void* W_up,
+                          int rows, int cols, const float* X, int n_tokens,
+                          float* Y_swiglu, ThreadPool* pool) {
+    const size_t rb_g = row_bytes(t_gate, cols);
+    const size_t rb_u = row_bytes(t_up, cols);
+    if (W_gate == nullptr || W_up == nullptr || X == nullptr || Y_swiglu == nullptr ||
+        rows <= 0 || cols <= 0 || n_tokens <= 0 || rb_g == 0 || rb_u == 0) {
         return;
     }
     const auto* base_g = static_cast<const uint8_t*>(W_gate);
     const auto* base_u = static_cast<const uint8_t*>(W_up);
     detail::run_row_tiles(rows, pool, [&](int r0, int r1) {
-        avx2_gemv_dual_range(t_gate, base_g, rb_g, t_up, base_u, rb_u, r0, r1, cols, x, y_swiglu);
+        scalar_gemm_dual_range(t_gate, base_g, rb_g, t_up, base_u, rb_u, r0, r1, cols, X, n_tokens, Y_swiglu, rows);
+    });
+}
+
+void gemm_dual_f32_avx2(GGMLType t_gate, const void* W_gate,
+                        GGMLType t_up, const void* W_up,
+                        int rows, int cols, const float* X, int n_tokens,
+                        float* Y_swiglu, ThreadPool* pool) {
+    const size_t rb_g = row_bytes(t_gate, cols);
+    const size_t rb_u = row_bytes(t_up, cols);
+    if (W_gate == nullptr || W_up == nullptr || X == nullptr || Y_swiglu == nullptr ||
+        rows <= 0 || cols <= 0 || n_tokens <= 0 || rb_g == 0 || rb_u == 0) {
+        return;
+    }
+#if defined(_M_X64) || defined(__x86_64__) || defined(_M_IX86) || defined(__i386__)
+    if (!cpu_has_avx2()) {
+        gemm_dual_f32_scalar(t_gate, W_gate, t_up, W_up, rows, cols, X, n_tokens, Y_swiglu, pool);
+        return;
+    }
+    const auto* base_g = static_cast<const uint8_t*>(W_gate);
+    const auto* base_u = static_cast<const uint8_t*>(W_up);
+    detail::run_row_tiles(rows, pool, [&](int r0, int r1) {
+        avx2_gemm_dual_range(t_gate, base_g, rb_g, t_up, base_u, rb_u, r0, r1, cols, X, n_tokens, Y_swiglu, rows);
     });
 #else
-    gemv_dual_f32_scalar(t_gate, W_gate, t_up, W_up, rows, cols, x, y_swiglu, pool);
+    gemm_dual_f32_scalar(t_gate, W_gate, t_up, W_up, rows, cols, X, n_tokens, Y_swiglu, pool);
 #endif
 }
 
@@ -961,6 +1208,216 @@ void gemv_dual_f32(GGMLType t_gate, const void* W_gate,
         case SimdBackend::Scalar:
         default:
             gemv_dual_f32_scalar(t_gate, W_gate, t_up, W_up, rows, cols, x, y_swiglu, pool);
+            break;
+    }
+}
+
+void gemm_f32(GGMLType type, const void* W, int rows, int cols,
+              const float* X, int n_tokens, float* Y,
+              ThreadPool* pool) {
+    switch (active_simd_backend()) {
+        case SimdBackend::AVX512:
+            gemm_f32_avx512(type, W, rows, cols, X, n_tokens, Y, pool);
+            break;
+        case SimdBackend::AVX2:
+            gemm_f32_avx2(type, W, rows, cols, X, n_tokens, Y, pool);
+            break;
+        case SimdBackend::Scalar:
+        default:
+            gemm_f32_scalar(type, W, rows, cols, X, n_tokens, Y, pool);
+            break;
+    }
+}
+
+void gemm_dual_f32(GGMLType t_gate, const void* W_gate,
+                   GGMLType t_up, const void* W_up,
+                   int rows, int cols, const float* X, int n_tokens,
+                   float* Y_swiglu, ThreadPool* pool) {
+    switch (active_simd_backend()) {
+        case SimdBackend::AVX512:
+            gemm_dual_f32_avx512(t_gate, W_gate, t_up, W_up, rows, cols, X, n_tokens, Y_swiglu, pool);
+            break;
+        case SimdBackend::AVX2:
+            gemm_dual_f32_avx2(t_gate, W_gate, t_up, W_up, rows, cols, X, n_tokens, Y_swiglu, pool);
+            break;
+        case SimdBackend::Scalar:
+        default:
+            gemm_dual_f32_scalar(t_gate, W_gate, t_up, W_up, rows, cols, X, n_tokens, Y_swiglu, pool);
+            break;
+    }
+}
+
+void gemv_rows_range(GGMLType type, const void* W, int row0, int row1, int cols,
+                     const float* x, float* y_out) {
+    gemm_rows_range(type, W, row0, row1, cols, x, 1, y_out, row1);
+}
+
+void gemv_dual_rows_range(GGMLType t_gate, const void* W_gate,
+                          GGMLType t_up, const void* W_up,
+                          int row0, int row1, int cols,
+                          const float* x, float* y_swiglu_out) {
+    gemm_dual_rows_range(t_gate, W_gate, t_up, W_up, row0, row1, cols, x, 1, y_swiglu_out, row1);
+}
+
+void gemm_rows_range(GGMLType type, const void* W, int row0, int row1, int cols,
+                     const float* X, int n_tokens, float* Y_out, int y_stride) {
+    const size_t rb = row_bytes(type, cols);
+    if (W == nullptr || X == nullptr || Y_out == nullptr ||
+        row0 < 0 || row1 <= row0 || cols <= 0 || n_tokens <= 0 || y_stride < row1 || rb == 0) {
+        return;
+    }
+    switch (active_simd_backend()) {
+        case SimdBackend::AVX512:
+            gemm_rows_range_avx512(type, W, row0, row1, cols, X, n_tokens, Y_out, y_stride);
+            break;
+        case SimdBackend::AVX2:
+#if defined(_M_X64) || defined(__x86_64__) || defined(_M_IX86) || defined(__i386__)
+            avx2_gemm_range(type, static_cast<const uint8_t*>(W), rb,
+                            row0, row1, cols, X, n_tokens, Y_out, y_stride);
+            break;
+#endif
+        case SimdBackend::Scalar:
+        default:
+            scalar_gemm_range(type, static_cast<const uint8_t*>(W), rb,
+                              row0, row1, cols, X, n_tokens, Y_out, y_stride);
+            break;
+    }
+}
+
+void gemm_dual_rows_range(GGMLType t_gate, const void* W_gate,
+                          GGMLType t_up, const void* W_up,
+                          int row0, int row1, int cols,
+                          const float* X, int n_tokens,
+                          float* Y_swiglu_out, int y_stride) {
+    const size_t rb_g = row_bytes(t_gate, cols);
+    const size_t rb_u = row_bytes(t_up, cols);
+    if (W_gate == nullptr || W_up == nullptr || X == nullptr || Y_swiglu_out == nullptr ||
+        row0 < 0 || row1 <= row0 || cols <= 0 || n_tokens <= 0 || y_stride < row1 ||
+        rb_g == 0 || rb_u == 0) {
+        return;
+    }
+    switch (active_simd_backend()) {
+        case SimdBackend::AVX512:
+            gemm_dual_rows_range_avx512(t_gate, W_gate, t_up, W_up,
+                                        row0, row1, cols, X, n_tokens, Y_swiglu_out, y_stride);
+            break;
+        case SimdBackend::AVX2:
+#if defined(_M_X64) || defined(__x86_64__) || defined(_M_IX86) || defined(__i386__)
+            avx2_gemm_dual_range(t_gate, static_cast<const uint8_t*>(W_gate), rb_g,
+                                 t_up, static_cast<const uint8_t*>(W_up), rb_u,
+                                 row0, row1, cols, X, n_tokens, Y_swiglu_out, y_stride);
+            break;
+#endif
+        case SimdBackend::Scalar:
+        default:
+            scalar_gemm_dual_range(t_gate, static_cast<const uint8_t*>(W_gate), rb_g,
+                                   t_up, static_cast<const uint8_t*>(W_up), rb_u,
+                                   row0, row1, cols, X, n_tokens, Y_swiglu_out, y_stride);
+            break;
+    }
+}
+
+void gemm_f32_fp32(GGMLType type, const void* W, int rows, int cols,
+                   const float* X, int n_tokens, float* Y,
+                   ThreadPool* pool) {
+    switch (active_simd_backend()) {
+        case SimdBackend::AVX512:
+            gemm_f32_avx512_fp32(type, W, rows, cols, X, n_tokens, Y, pool);
+            break;
+        case SimdBackend::AVX2:
+            gemm_f32_avx2(type, W, rows, cols, X, n_tokens, Y, pool);
+            break;
+        case SimdBackend::Scalar:
+        default:
+            gemm_f32_scalar(type, W, rows, cols, X, n_tokens, Y, pool);
+            break;
+    }
+}
+
+void gemm_dual_f32_fp32(GGMLType t_gate, const void* W_gate,
+                        GGMLType t_up, const void* W_up,
+                        int rows, int cols, const float* X, int n_tokens,
+                        float* Y_swiglu, ThreadPool* pool) {
+    switch (active_simd_backend()) {
+        case SimdBackend::AVX512:
+            gemm_dual_f32_avx512_fp32(t_gate, W_gate, t_up, W_up, rows, cols, X, n_tokens, Y_swiglu, pool);
+            break;
+        case SimdBackend::AVX2:
+            gemm_dual_f32_avx2(t_gate, W_gate, t_up, W_up, rows, cols, X, n_tokens, Y_swiglu, pool);
+            break;
+        case SimdBackend::Scalar:
+        default:
+            gemm_dual_f32_scalar(t_gate, W_gate, t_up, W_up, rows, cols, X, n_tokens, Y_swiglu, pool);
+            break;
+    }
+}
+
+void gemv_rows_range_fp32(GGMLType type, const void* W, int row0, int row1, int cols,
+                          const float* x, float* y_out) {
+    gemm_rows_range_fp32(type, W, row0, row1, cols, x, 1, y_out, row1);
+}
+
+void gemv_dual_rows_range_fp32(GGMLType t_gate, const void* W_gate,
+                               GGMLType t_up, const void* W_up,
+                               int row0, int row1, int cols,
+                               const float* x, float* y_swiglu_out) {
+    gemm_dual_rows_range_fp32(t_gate, W_gate, t_up, W_up, row0, row1, cols, x, 1, y_swiglu_out, row1);
+}
+
+void gemm_rows_range_fp32(GGMLType type, const void* W, int row0, int row1, int cols,
+                          const float* X, int n_tokens, float* Y_out, int y_stride) {
+    const size_t rb = row_bytes(type, cols);
+    if (W == nullptr || X == nullptr || Y_out == nullptr ||
+        row0 < 0 || row1 <= row0 || cols <= 0 || n_tokens <= 0 || y_stride < row1 || rb == 0) {
+        return;
+    }
+    switch (active_simd_backend()) {
+        case SimdBackend::AVX512:
+            gemm_fp32_rows_range_avx512(type, W, row0, row1, cols, X, n_tokens, Y_out, y_stride);
+            break;
+        case SimdBackend::AVX2:
+#if defined(_M_X64) || defined(__x86_64__) || defined(_M_IX86) || defined(__i386__)
+            avx2_gemm_range(type, static_cast<const uint8_t*>(W), rb,
+                            row0, row1, cols, X, n_tokens, Y_out, y_stride);
+            break;
+#endif
+        case SimdBackend::Scalar:
+        default:
+            scalar_gemm_range(type, static_cast<const uint8_t*>(W), rb,
+                              row0, row1, cols, X, n_tokens, Y_out, y_stride);
+            break;
+    }
+}
+
+void gemm_dual_rows_range_fp32(GGMLType t_gate, const void* W_gate,
+                               GGMLType t_up, const void* W_up,
+                               int row0, int row1, int cols,
+                               const float* X, int n_tokens,
+                               float* Y_swiglu_out, int y_stride) {
+    const size_t rb_g = row_bytes(t_gate, cols);
+    const size_t rb_u = row_bytes(t_up, cols);
+    if (W_gate == nullptr || W_up == nullptr || X == nullptr || Y_swiglu_out == nullptr ||
+        row0 < 0 || row1 <= row0 || cols <= 0 || n_tokens <= 0 || y_stride < row1 ||
+        rb_g == 0 || rb_u == 0) {
+        return;
+    }
+    switch (active_simd_backend()) {
+        case SimdBackend::AVX512:
+            gemm_dual_fp32_rows_range_avx512(t_gate, W_gate, t_up, W_up,
+                                             row0, row1, cols, X, n_tokens, Y_swiglu_out, y_stride);
+            break;
+        case SimdBackend::AVX2:
+#if defined(_M_X64) || defined(__x86_64__) || defined(_M_IX86) || defined(__i386__)
+            avx2_gemm_dual_range(t_gate, static_cast<const uint8_t*>(W_gate), rb_g,
+                                 t_up, static_cast<const uint8_t*>(W_up), rb_u,
+                                 row0, row1, cols, X, n_tokens, Y_swiglu_out, y_stride);
+            break;
+#endif
+        case SimdBackend::Scalar:
+        default:
+            scalar_gemm_dual_range(t_gate, static_cast<const uint8_t*>(W_gate), rb_g,
+                                   t_up, static_cast<const uint8_t*>(W_up), rb_u,
+                                   row0, row1, cols, X, n_tokens, Y_swiglu_out, y_stride);
             break;
     }
 }

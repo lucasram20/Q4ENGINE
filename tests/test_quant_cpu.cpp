@@ -6,6 +6,7 @@
 #include "kernels/cpu/quant_cpu.h"
 
 #include <algorithm>
+#include <chrono>
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
@@ -218,6 +219,73 @@ void verify_close_vectors(const std::vector<float>& got, const std::vector<float
     }
     Q4_EXPECT_TRUE(max_abs < max_abs_tol);
     Q4_EXPECT_TRUE(max_rel < max_rel_tol);
+}
+
+double compute_cosine_sim(const std::vector<float>& a, const std::vector<float>& b) {
+    double dot = 0.0;
+    double na = 0.0;
+    double nb = 0.0;
+    for (size_t i = 0; i < a.size(); ++i) {
+        const double va = static_cast<double>(a[i]);
+        const double vb = static_cast<double>(b[i]);
+        dot += va * vb;
+        na += va * va;
+        nb += vb * vb;
+    }
+    if (na <= 0.0 || nb <= 0.0) {
+        return (na == nb) ? 1.0 : 0.0;
+    }
+    return dot / (std::sqrt(na) * std::sqrt(nb));
+}
+
+void verify_vnni_parity(const std::vector<float>& got, const std::vector<float>& ref,
+                        float max_abs_tol, float max_rel_tol, double min_cos_sim, const char* label) {
+    Q4_EXPECT_EQ(got.size(), ref.size());
+    float max_abs = 0.0f;
+    float max_rel = 0.0f;
+    size_t worst_idx = 0;
+    for (size_t i = 0; i < ref.size(); ++i) {
+        Q4_EXPECT_TRUE(std::isfinite(got[i]));
+        const float abs_err = std::fabs(got[i] - ref[i]);
+        if (abs_err > max_abs) {
+            max_abs = abs_err;
+            worst_idx = i;
+        }
+        const float denom = std::fabs(ref[i]);
+        if (denom > 0.5f) {
+            const float rel_err = abs_err / denom;
+            if (rel_err > max_rel) {
+                max_rel = rel_err;
+            }
+        }
+    }
+    const double cos_sim = compute_cosine_sim(got, ref);
+    if (max_abs >= max_abs_tol || max_rel >= max_rel_tol || cos_sim <= min_cos_sim) {
+        std::fprintf(stderr,
+                     "  [%s] worst idx=%zu got=%.7f ref=%.7f max_abs=%.3e (tol %.3e) max_rel=%.3e (tol %.3e) cos=%.7f\n",
+                     label, worst_idx, got[worst_idx], ref[worst_idx],
+                     max_abs, max_abs_tol, max_rel, max_rel_tol, cos_sim);
+    }
+    Q4_EXPECT_TRUE(max_abs < max_abs_tol);
+    Q4_EXPECT_TRUE(max_rel < max_rel_tol);
+    Q4_EXPECT_TRUE(cos_sim > min_cos_sim);
+}
+
+bool is_vnni_type(q4::GGMLType t) {
+    return t == q4::GGMLType::Q8_0 || t == q4::GGMLType::Q4_K ||
+           t == q4::GGMLType::IQ3_S || t == q4::GGMLType::IQ4_XS;
+}
+
+std::vector<float> dequant_q8_k_vec(const float* x, int cols) {
+    const int nb = (cols + 255) / 256;
+    std::vector<q4::cpu::BlockQ8_K> blks(static_cast<size_t>(nb));
+    q4::cpu::quantize_row_q8_k(x, blks.data(), cols);
+    std::vector<float> out(static_cast<size_t>(cols), 0.0f);
+    for (int i = 0; i < cols; ++i) {
+        const auto& b = blks[static_cast<size_t>(i / 256)];
+        out[static_cast<size_t>(i)] = b.d * static_cast<float>(b.qs[i % 256]);
+    }
+    return out;
 }
 
 constexpr q4::GGMLType kAllTypes[] = {
@@ -504,8 +572,24 @@ Q4_TEST(gemv_f32_single_and_multithreaded_all_8_types) {
                 q4::cpu::gemv_f32(t, W.data(), rows, cols, x.data(), y_st.data(), nullptr);
                 q4::cpu::gemv_f32(t, W.data(), rows, cols, x.data(), y_mt.data(), &pool);
 
-                verify_close_vectors(y_st, ref, 1e-4f, 1e-5f, "gemv_f32_st");
-                verify_close_vectors(y_mt, ref, 1e-4f, 1e-5f, "gemv_f32_mt");
+                verify_close_vectors(y_st, y_mt, 1e-5f, 1e-6f, "gemv_f32_st_vs_mt");
+                if (q4::cpu::cpu_has_avx512_vnni() && is_vnni_type(t)) {
+                    const auto x_q8 = dequant_q8_k_vec(x.data(), cols);
+                    std::vector<float> ref_q8(static_cast<size_t>(rows));
+                    for (int r = 0; r < rows; ++r) {
+                        ref_q8[static_cast<size_t>(r)] =
+                            q4::cpu::dot_row_scalar(t, W.data() + static_cast<size_t>(r) * rb, x_q8.data(), cols);
+                    }
+                    verify_close_vectors(y_st, ref_q8, 1e-4f, 1e-5f, "gemv_f32_vnni_exact_q8k");
+                    if (rows >= 16) {
+                        Q4_EXPECT_TRUE(compute_cosine_sim(y_st, ref) > 0.9999);
+                    } else {
+                        Q4_EXPECT_TRUE(compute_cosine_sim(y_st, ref) > 0.9998);
+                    }
+                } else {
+                    verify_close_vectors(y_st, ref, 1e-4f, 1e-5f, "gemv_f32_st");
+                    verify_close_vectors(y_mt, ref, 1e-4f, 1e-5f, "gemv_f32_mt");
+                }
 
                 if (q4::cpu::cpu_has_avx2()) {
                     std::vector<float> y_avx2(static_cast<size_t>(rows), 0.0f);
@@ -564,8 +648,26 @@ Q4_TEST(gemv_dual_f32_same_and_mixed_types) {
             q4::cpu::gemv_dual_f32(pairs[p].t_gate, W_gate.data(), pairs[p].t_up, W_up.data(),
                                    rows, cols, x.data(), y_mt.data(), &pool);
 
-            verify_close_vectors(y_st, ref, 1e-4f, 1e-4f, "gemv_dual_st");
-            verify_close_vectors(y_mt, ref, 1e-4f, 1e-4f, "gemv_dual_mt");
+            verify_close_vectors(y_st, y_mt, 1e-5f, 1e-6f, "gemv_dual_st_vs_mt");
+            if (q4::cpu::cpu_has_avx512_vnni() &&
+                (is_vnni_type(pairs[p].t_gate) || is_vnni_type(pairs[p].t_up))) {
+                const auto x_q8 = dequant_q8_k_vec(x.data(), cols);
+                std::vector<float> ref_q8(static_cast<size_t>(rows));
+                for (int r = 0; r < rows; ++r) {
+                    const float g = is_vnni_type(pairs[p].t_gate)
+                        ? q4::cpu::dot_row_scalar(pairs[p].t_gate, W_gate.data() + static_cast<size_t>(r) * rb_g, x_q8.data(), cols)
+                        : q4::cpu::dot_row_scalar(pairs[p].t_gate, W_gate.data() + static_cast<size_t>(r) * rb_g, x.data(), cols);
+                    const float u = is_vnni_type(pairs[p].t_up)
+                        ? q4::cpu::dot_row_scalar(pairs[p].t_up, W_up.data() + static_cast<size_t>(r) * rb_u, x_q8.data(), cols)
+                        : q4::cpu::dot_row_scalar(pairs[p].t_up, W_up.data() + static_cast<size_t>(r) * rb_u, x.data(), cols);
+                    ref_q8[static_cast<size_t>(r)] = silu_ref(g) * u;
+                }
+                verify_close_vectors(y_st, ref_q8, 1e-4f, 1e-4f, "gemv_dual_vnni_exact_q8k");
+                Q4_EXPECT_TRUE(compute_cosine_sim(y_st, ref) > 0.9999);
+            } else {
+                verify_close_vectors(y_st, ref, 1e-4f, 1e-4f, "gemv_dual_st");
+                verify_close_vectors(y_mt, ref, 1e-4f, 1e-4f, "gemv_dual_mt");
+            }
 
             if (q4::cpu::cpu_has_avx2()) {
                 std::vector<float> y_avx2(static_cast<size_t>(rows), 0.0f);
@@ -619,8 +721,24 @@ Q4_TEST(edge_cases_non16_cols_and_empty_inputs) {
         q4::cpu::gemv_f32(q4::GGMLType::IQ3_S, Wg.data(), rows, cols, x.data(), ref_g.data(), &pool);
         q4::cpu::gemv_dual_f32(q4::GGMLType::IQ3_S, Wg.data(), q4::GGMLType::IQ4_XS, Wu.data(),
                                rows, cols, x.data(), ref_d.data(), &pool);
-        verify_close_vectors(ref_g, yg, 1e-4f, 1e-5f, "scalar_vs_dispatch_gemv");
-        verify_close_vectors(ref_d, yd, 1e-4f, 1e-4f, "scalar_vs_dispatch_dual");
+        if (q4::cpu::cpu_has_avx512_vnni()) {
+            const auto x_q8 = dequant_q8_k_vec(x.data(), cols);
+            std::vector<float> yg_q8(static_cast<size_t>(rows)), yd_q8(static_cast<size_t>(rows));
+            for (int r = 0; r < rows; ++r) {
+                yg_q8[static_cast<size_t>(r)] = q4::cpu::dot_row_scalar(
+                    q4::GGMLType::IQ3_S, Wg.data() + static_cast<size_t>(r) * q4::row_bytes(q4::GGMLType::IQ3_S, cols), x_q8.data(), cols);
+                const float u = q4::cpu::dot_row_scalar(
+                    q4::GGMLType::IQ4_XS, Wu.data() + static_cast<size_t>(r) * q4::row_bytes(q4::GGMLType::IQ4_XS, cols), x_q8.data(), cols);
+                yd_q8[static_cast<size_t>(r)] = silu_ref(yg_q8[static_cast<size_t>(r)]) * u;
+            }
+            verify_close_vectors(ref_g, yg_q8, 1e-4f, 1e-5f, "dispatch_gemv_exact_q8k");
+            verify_close_vectors(ref_d, yd_q8, 1e-4f, 1e-4f, "dispatch_dual_exact_q8k");
+            Q4_EXPECT_TRUE(compute_cosine_sim(ref_g, yg) > 0.9998);
+            Q4_EXPECT_TRUE(compute_cosine_sim(ref_d, yd) > 0.9998);
+        } else {
+            verify_close_vectors(ref_g, yg, 1e-4f, 1e-5f, "scalar_vs_dispatch_gemv");
+            verify_close_vectors(ref_d, yd, 1e-4f, 1e-4f, "scalar_vs_dispatch_dual");
+        }
     }
 
     // Zero rows / cols / null safety
@@ -628,8 +746,384 @@ Q4_TEST(edge_cases_non16_cols_and_empty_inputs) {
     q4::cpu::dequant_row(q4::GGMLType::Q4_0, nullptr, &dummy, 0);
     q4::cpu::gemv_f32(q4::GGMLType::Q4_0, nullptr, 0, 32, nullptr, &dummy, nullptr);
     q4::cpu::gemv_dual_f32(q4::GGMLType::Q4_0, nullptr, q4::GGMLType::Q4_0, nullptr, 0, 32, nullptr, &dummy, nullptr);
+    q4::cpu::gemm_f32(q4::GGMLType::Q4_0, nullptr, 0, 32, nullptr, 2, &dummy, nullptr);
+    q4::cpu::gemm_dual_f32(q4::GGMLType::Q4_0, nullptr, q4::GGMLType::Q4_0, nullptr, 0, 32, nullptr, 2, &dummy, nullptr);
+    q4::cpu::gemv_rows_range(q4::GGMLType::Q4_0, nullptr, 4, 2, 32, nullptr, &dummy);
+    q4::cpu::gemm_rows_range(q4::GGMLType::Q4_0, nullptr, 0, 4, 32, nullptr, 2, &dummy, 2);
     Q4_EXPECT_EQ(q4::cpu::dot_row_scalar(q4::GGMLType::Q4_0, nullptr, nullptr, 32), 0.0f);
     Q4_EXPECT_EQ(dummy, 123.0f);
+}
+
+Q4_TEST(vnni_cpuid_q8_k_quant_and_parity_512_and_2048) {
+    const bool has_avx512 = q4::cpu::cpu_has_avx512f();
+    const bool has_vnni = q4::cpu::cpu_has_avx512_vnni();
+    std::printf("  CPUID VNNI: AVX-512F=%s, AVX-512_VNNI=%s\n",
+                has_avx512 ? "YES" : "NO", has_vnni ? "YES" : "NO");
+    if (has_vnni) {
+        Q4_EXPECT_TRUE(has_avx512);
+    }
+
+    // Verify BlockQ8_K quantization including non-256-multiple length (cols=160) & zero vector.
+    {
+        std::vector<float> zeros(256, 0.0f);
+        q4::cpu::BlockQ8_K zblk{};
+        zblk.d = 99.0f;
+        std::memset(zblk.qs, 0x55, sizeof(zblk.qs));
+        std::memset(zblk.bsums, 0x33, sizeof(zblk.bsums));
+        q4::cpu::quantize_row_q8_k(zeros.data(), &zblk, 256);
+        Q4_EXPECT_EQ(zblk.d, 0.0f);
+        for (int j = 0; j < 256; ++j) {
+            Q4_EXPECT_EQ(zblk.qs[j], 0);
+        }
+        for (int s = 0; s < 16; ++s) {
+            Q4_EXPECT_EQ(zblk.bsums[s], 0);
+        }
+
+        const auto x160 = make_random_vec(160, 7771ULL);
+        q4::cpu::BlockQ8_K blk160{};
+        q4::cpu::quantize_row_q8_k(x160.data(), &blk160, 160);
+        Q4_EXPECT_TRUE(blk160.d > 0.0f);
+        for (int j = 160; j < 256; ++j) {
+            Q4_EXPECT_EQ(blk160.qs[j], 0);
+        }
+        for (int s = 0; s < 16; ++s) {
+            int sum = 0;
+            for (int j = 0; j < 16; ++j) {
+                sum += blk160.qs[s * 16 + j];
+            }
+            Q4_EXPECT_EQ(static_cast<int>(blk160.bsums[s]), sum);
+        }
+        float max_recon_err = 0.0f;
+        for (int j = 0; j < 160; ++j) {
+            const float recon = blk160.d * static_cast<float>(blk160.qs[j]);
+            max_recon_err = std::max(max_recon_err, std::fabs(recon - x160[static_cast<size_t>(j)]));
+        }
+        Q4_EXPECT_TRUE(max_recon_err <= blk160.d * 0.501f);
+    }
+
+    // Verify VNNI dot parity vs dot_row_scalar across IQ3_S, IQ4_XS, Q4_K, Q8_0 (cols=512 & 2048):
+    // 1) Bit-exactness vs dot_row_scalar on the Q8_K quantized activation (< 1e-5f)
+    // 2) Transformer-scale parity vs FP32 dot_row_scalar (max_abs_err < 2e-3f & cos > 0.9999)
+    const q4::GGMLType vnni_types[] = {
+        q4::GGMLType::IQ3_S,
+        q4::GGMLType::IQ4_XS,
+        q4::GGMLType::Q4_K,
+        q4::GGMLType::Q8_0,
+    };
+    for (int cols : {512, 2048}) {
+        const auto x = make_random_vec(cols, 31000ULL + cols);
+        const auto x_q8 = dequant_q8_k_vec(x.data(), cols);
+        for (auto t : vnni_types) {
+            const int rows = 32;
+            const auto W = make_random_matrix(t, rows, cols, 32000ULL + static_cast<uint64_t>(t) * 19ULL + cols, 0.015f);
+            const size_t rb = q4::row_bytes(t, cols);
+            std::vector<float> ref(static_cast<size_t>(rows));
+            std::vector<float> ref_q8(static_cast<size_t>(rows));
+            std::vector<float> got_dot(static_cast<size_t>(rows));
+            std::vector<float> got_gemv(static_cast<size_t>(rows));
+            for (int r = 0; r < rows; ++r) {
+                const uint8_t* w_row = W.data() + static_cast<size_t>(r) * rb;
+                ref[static_cast<size_t>(r)] = q4::cpu::dot_row_scalar(t, w_row, x.data(), cols);
+                ref_q8[static_cast<size_t>(r)] = q4::cpu::dot_row_scalar(t, w_row, x_q8.data(), cols);
+                if (has_vnni) {
+                    got_dot[static_cast<size_t>(r)] = q4::cpu::dot_row_avx512_vnni(t, w_row, x.data(), cols);
+                }
+            }
+            q4::cpu::gemv_f32(t, W.data(), rows, cols, x.data(), got_gemv.data(), nullptr);
+            if (has_vnni) {
+                verify_close_vectors(got_dot, ref_q8, 1e-5f, 1e-5f, "vnni_dot_vs_q8k_ref");
+                verify_vnni_parity(got_dot, ref, 2e-3f, 5e-3f, 0.9999, "vnni_dot_vs_fp32_scalar");
+                verify_close_vectors(got_gemv, got_dot, 1e-6f, 1e-6f, "vnni_gemv_vs_dot");
+            } else {
+                verify_close_vectors(got_gemv, ref, 1e-4f, 1e-5f, "fallback_gemv_vs_scalar");
+            }
+        }
+    }
+
+    // Verify Q8_0 non-256-multiple cols (cols = 160 = 5 * 32) VNNI tail handling
+    if (has_vnni) {
+        const int rows = 11;
+        const int cols = 160;
+        const auto W = make_random_matrix(q4::GGMLType::Q8_0, rows, cols, 39991ULL, 0.02f);
+        const auto x = make_random_vec(cols, 39992ULL);
+        const auto x_q8 = dequant_q8_k_vec(x.data(), cols);
+        std::vector<float> ref(static_cast<size_t>(rows));
+        std::vector<float> ref_q8(static_cast<size_t>(rows));
+        std::vector<float> got(static_cast<size_t>(rows));
+        const size_t rb = q4::row_bytes(q4::GGMLType::Q8_0, cols);
+        for (int r = 0; r < rows; ++r) {
+            ref[static_cast<size_t>(r)] = q4::cpu::dot_row_scalar(
+                q4::GGMLType::Q8_0, W.data() + static_cast<size_t>(r) * rb, x.data(), cols);
+            ref_q8[static_cast<size_t>(r)] = q4::cpu::dot_row_scalar(
+                q4::GGMLType::Q8_0, W.data() + static_cast<size_t>(r) * rb, x_q8.data(), cols);
+        }
+        q4::cpu::gemv_f32(q4::GGMLType::Q8_0, W.data(), rows, cols, x.data(), got.data(), nullptr);
+        verify_close_vectors(got, ref_q8, 1e-5f, 1e-5f, "q8_0_cols160_vs_q8k_ref");
+        verify_vnni_parity(got, ref, 2e-3f, 5e-3f, 0.9999, "q8_0_cols160_vnni");
+    }
+}
+
+Q4_TEST(gemm_and_gemm_dual_batched_parity_n1_2_3_4_7_16) {
+    q4::ThreadPool pool(8);
+    const int token_counts[] = {1, 2, 3, 4, 7, 16};
+    const int cols = 512;
+    const int rows = 37;
+
+    for (int n_tokens : token_counts) {
+        const auto X = make_random_vec(n_tokens * cols, 41000ULL + n_tokens);
+        for (auto t : kAllTypes) {
+            const auto W = make_random_matrix(t, rows, cols, 42000ULL + static_cast<uint64_t>(t) * 23ULL + n_tokens, 0.02f);
+
+            std::vector<float> ref_gemv(static_cast<size_t>(n_tokens) * rows, 0.0f);
+            std::vector<float> ref_scalar(static_cast<size_t>(n_tokens) * rows, 0.0f);
+            const size_t rb = q4::row_bytes(t, cols);
+            for (int tok = 0; tok < n_tokens; ++tok) {
+                const float* xt = X.data() + static_cast<size_t>(tok) * cols;
+                float* yt = ref_gemv.data() + static_cast<size_t>(tok) * rows;
+                q4::cpu::gemv_f32(t, W.data(), rows, cols, xt, yt, nullptr);
+                for (int r = 0; r < rows; ++r) {
+                    ref_scalar[static_cast<size_t>(tok) * rows + r] =
+                        q4::cpu::dot_row_scalar(t, W.data() + static_cast<size_t>(r) * rb, xt, cols);
+                }
+            }
+
+            std::vector<float> y_st(static_cast<size_t>(n_tokens) * rows, 0.0f);
+            std::vector<float> y_mt(static_cast<size_t>(n_tokens) * rows, 0.0f);
+            q4::cpu::gemm_f32(t, W.data(), rows, cols, X.data(), n_tokens, y_st.data(), nullptr);
+            q4::cpu::gemm_f32(t, W.data(), rows, cols, X.data(), n_tokens, y_mt.data(), &pool);
+
+            verify_close_vectors(y_st, ref_gemv, 1e-5f, 1e-5f, "gemm_vs_gemv_st");
+            verify_close_vectors(y_mt, ref_gemv, 1e-5f, 1e-5f, "gemm_vs_gemv_mt");
+            verify_vnni_parity(y_mt, ref_scalar, 2e-3f, 6e-3f, 0.9999, "gemm_vs_scalar");
+
+            if (q4::cpu::cpu_has_avx2()) {
+                std::vector<float> y_avx2(static_cast<size_t>(n_tokens) * rows, 0.0f);
+                q4::cpu::gemm_f32_avx2(t, W.data(), rows, cols, X.data(), n_tokens, y_avx2.data(), &pool);
+                verify_close_vectors(y_avx2, ref_scalar, 1e-4f, 1e-5f, "gemm_avx2_vs_scalar");
+            }
+        }
+
+        // Mixed and same-type gemm_dual_f32
+        struct Pair { q4::GGMLType g; q4::GGMLType u; };
+        const Pair dual_pairs[] = {
+            {q4::GGMLType::IQ3_S, q4::GGMLType::IQ3_S},
+            {q4::GGMLType::IQ4_XS, q4::GGMLType::IQ4_XS},
+            {q4::GGMLType::Q4_K, q4::GGMLType::Q4_K},
+            {q4::GGMLType::Q8_0, q4::GGMLType::Q8_0},
+            {q4::GGMLType::IQ3_S, q4::GGMLType::IQ4_XS},
+            {q4::GGMLType::F16, q4::GGMLType::F16},
+        };
+        for (size_t pi = 0; pi < sizeof(dual_pairs) / sizeof(dual_pairs[0]); ++pi) {
+            const auto Wg = make_random_matrix(dual_pairs[pi].g, rows, cols, 43000ULL + pi * 13ULL + n_tokens, 0.05f);
+            const auto Wu = make_random_matrix(dual_pairs[pi].u, rows, cols, 44000ULL + pi * 17ULL + n_tokens, 0.05f);
+
+            std::vector<float> ref_dual(static_cast<size_t>(n_tokens) * rows, 0.0f);
+            for (int tok = 0; tok < n_tokens; ++tok) {
+                q4::cpu::gemv_dual_f32(dual_pairs[pi].g, Wg.data(), dual_pairs[pi].u, Wu.data(),
+                                       rows, cols, X.data() + static_cast<size_t>(tok) * cols,
+                                       ref_dual.data() + static_cast<size_t>(tok) * rows, nullptr);
+            }
+
+            std::vector<float> y_st(static_cast<size_t>(n_tokens) * rows, 0.0f);
+            std::vector<float> y_mt(static_cast<size_t>(n_tokens) * rows, 0.0f);
+            q4::cpu::gemm_dual_f32(dual_pairs[pi].g, Wg.data(), dual_pairs[pi].u, Wu.data(),
+                                   rows, cols, X.data(), n_tokens, y_st.data(), nullptr);
+            q4::cpu::gemm_dual_f32(dual_pairs[pi].g, Wg.data(), dual_pairs[pi].u, Wu.data(),
+                                   rows, cols, X.data(), n_tokens, y_mt.data(), &pool);
+
+            verify_close_vectors(y_st, ref_dual, 1e-5f, 1e-5f, "gemm_dual_vs_gemv_st");
+            verify_close_vectors(y_mt, ref_dual, 1e-5f, 1e-5f, "gemm_dual_vs_gemv_mt");
+        }
+    }
+}
+
+Q4_TEST(rows_range_slicing_and_stride_isolation) {
+    const int rows = 45;
+    const int cols = 512;
+    const int n_tokens = 6;
+    const int y_stride = rows + 7;
+    const float kSentinel = -98765.0f;
+
+    const auto X = make_random_vec(n_tokens * cols, 51000ULL);
+    for (auto t : {q4::GGMLType::F32, q4::GGMLType::Q4_0, q4::GGMLType::Q8_0,
+                   q4::GGMLType::Q4_K, q4::GGMLType::IQ3_S, q4::GGMLType::IQ4_XS}) {
+        const auto Wg = make_random_matrix(t, rows, cols, 52000ULL + static_cast<uint64_t>(t), 0.05f);
+        const auto Wu = make_random_matrix(q4::GGMLType::IQ4_XS, rows, cols, 53000ULL + static_cast<uint64_t>(t), 0.05f);
+
+        std::vector<float> full_gemv(static_cast<size_t>(rows), 0.0f);
+        std::vector<float> full_dual_gemv(static_cast<size_t>(rows), 0.0f);
+        std::vector<float> full_gemm(static_cast<size_t>(n_tokens) * rows, 0.0f);
+        std::vector<float> full_dual_gemm(static_cast<size_t>(n_tokens) * rows, 0.0f);
+
+        q4::cpu::gemv_f32(t, Wg.data(), rows, cols, X.data(), full_gemv.data(), nullptr);
+        q4::cpu::gemv_dual_f32(t, Wg.data(), q4::GGMLType::IQ4_XS, Wu.data(),
+                               rows, cols, X.data(), full_dual_gemv.data(), nullptr);
+        q4::cpu::gemm_f32(t, Wg.data(), rows, cols, X.data(), n_tokens, full_gemm.data(), nullptr);
+        q4::cpu::gemm_dual_f32(t, Wg.data(), q4::GGMLType::IQ4_XS, Wu.data(),
+                               rows, cols, X.data(), n_tokens, full_dual_gemm.data(), nullptr);
+
+        // Slice [7, 33) leaving [0, 7) and [33, y_stride) untouched as sentinels.
+        const int row0 = 7;
+        const int row1 = 33;
+        std::vector<float> slice_gemv(static_cast<size_t>(y_stride), kSentinel);
+        std::vector<float> slice_dual_gemv(static_cast<size_t>(y_stride), kSentinel);
+        std::vector<float> slice_gemm(static_cast<size_t>(n_tokens) * y_stride, kSentinel);
+        std::vector<float> slice_dual_gemm(static_cast<size_t>(n_tokens) * y_stride, kSentinel);
+
+        q4::cpu::gemv_rows_range(t, Wg.data(), row0, row1, cols, X.data(), slice_gemv.data());
+        q4::cpu::gemv_dual_rows_range(t, Wg.data(), q4::GGMLType::IQ4_XS, Wu.data(),
+                                      row0, row1, cols, X.data(), slice_dual_gemv.data());
+        q4::cpu::gemm_rows_range(t, Wg.data(), row0, row1, cols, X.data(), n_tokens,
+                                 slice_gemm.data(), y_stride);
+        q4::cpu::gemm_dual_rows_range(t, Wg.data(), q4::GGMLType::IQ4_XS, Wu.data(),
+                                      row0, row1, cols, X.data(), n_tokens,
+                                      slice_dual_gemm.data(), y_stride);
+
+        // Also verify FP32-activation batched & row-range entry points (< 1e-4f vs scalar golden).
+        std::vector<float> fp32_gemm(static_cast<size_t>(n_tokens) * rows, 0.0f);
+        std::vector<float> fp32_dual(static_cast<size_t>(n_tokens) * rows, 0.0f);
+        std::vector<float> fp32_slice(static_cast<size_t>(n_tokens) * y_stride, kSentinel);
+        std::vector<float> fp32_dual_slice(static_cast<size_t>(n_tokens) * y_stride, kSentinel);
+        q4::cpu::gemm_f32_fp32(t, Wg.data(), rows, cols, X.data(), n_tokens, fp32_gemm.data(), nullptr);
+        q4::cpu::gemm_dual_f32_fp32(t, Wg.data(), q4::GGMLType::IQ4_XS, Wu.data(),
+                                    rows, cols, X.data(), n_tokens, fp32_dual.data(), nullptr);
+        q4::cpu::gemm_rows_range_fp32(t, Wg.data(), row0, row1, cols, X.data(), n_tokens,
+                                      fp32_slice.data(), y_stride);
+        q4::cpu::gemm_dual_rows_range_fp32(t, Wg.data(), q4::GGMLType::IQ4_XS, Wu.data(),
+                                           row0, row1, cols, X.data(), n_tokens,
+                                           fp32_dual_slice.data(), y_stride);
+        const size_t rb_t = q4::row_bytes(t, cols);
+        const size_t rb_u = q4::row_bytes(q4::GGMLType::IQ4_XS, cols);
+        for (int tok = 0; tok < n_tokens; ++tok) {
+            const float* xt = X.data() + static_cast<size_t>(tok) * cols;
+            for (int r = 0; r < rows; ++r) {
+                const float ref_g = q4::cpu::dot_row_scalar(t, Wg.data() + static_cast<size_t>(r) * rb_t, xt, cols);
+                const float ref_u = q4::cpu::dot_row_scalar(q4::GGMLType::IQ4_XS, Wu.data() + static_cast<size_t>(r) * rb_u, xt, cols);
+                Q4_EXPECT_NEAR(fp32_gemm[static_cast<size_t>(tok) * rows + r], ref_g, 1e-4f);
+                Q4_EXPECT_NEAR(fp32_dual[static_cast<size_t>(tok) * rows + r], silu_ref(ref_g) * ref_u, 1e-4f);
+            }
+            for (int r = 0; r < y_stride; ++r) {
+                const size_t sidx = static_cast<size_t>(tok) * y_stride + r;
+                if (r < row0 || r >= row1) {
+                    Q4_EXPECT_EQ(fp32_slice[sidx], kSentinel);
+                    Q4_EXPECT_EQ(fp32_dual_slice[sidx], kSentinel);
+                } else {
+                    const size_t fidx = static_cast<size_t>(tok) * rows + r;
+                    Q4_EXPECT_NEAR(fp32_slice[sidx], fp32_gemm[fidx], 1e-6f);
+                    Q4_EXPECT_NEAR(fp32_dual_slice[sidx], fp32_dual[fidx], 1e-6f);
+                }
+            }
+        }
+
+        for (int r = 0; r < y_stride; ++r) {
+            if (r < row0 || r >= row1) {
+                Q4_EXPECT_EQ(slice_gemv[static_cast<size_t>(r)], kSentinel);
+                Q4_EXPECT_EQ(slice_dual_gemv[static_cast<size_t>(r)], kSentinel);
+            } else {
+                Q4_EXPECT_NEAR(slice_gemv[static_cast<size_t>(r)], full_gemv[static_cast<size_t>(r)], 1e-6f);
+                Q4_EXPECT_NEAR(slice_dual_gemv[static_cast<size_t>(r)], full_dual_gemv[static_cast<size_t>(r)], 1e-6f);
+            }
+        }
+        for (int tok = 0; tok < n_tokens; ++tok) {
+            for (int r = 0; r < y_stride; ++r) {
+                const size_t sidx = static_cast<size_t>(tok) * y_stride + r;
+                if (r < row0 || r >= row1) {
+                    Q4_EXPECT_EQ(slice_gemm[sidx], kSentinel);
+                    Q4_EXPECT_EQ(slice_dual_gemm[sidx], kSentinel);
+                } else {
+                    const size_t fidx = static_cast<size_t>(tok) * rows + r;
+                    Q4_EXPECT_NEAR(slice_gemm[sidx], full_gemm[fidx], 1e-6f);
+                    Q4_EXPECT_NEAR(slice_dual_gemm[sidx], full_dual_gemm[fidx], 1e-6f);
+                }
+            }
+        }
+    }
+}
+
+Q4_TEST(microbench_iq3s_and_iq4xs_512x2048_single_vs_batched) {
+    q4::ThreadPool pool(8);
+    constexpr int kRows = 512;
+    constexpr int kCols = 2048;
+    constexpr int kIters = 400;
+
+    const auto x1 = make_random_vec(kCols, 60001ULL);
+    const auto x3 = make_random_vec(3 * kCols, 60003ULL);
+    const auto x16 = make_random_vec(16 * kCols, 60016ULL);
+    const auto s1 = make_random_vec(kRows, 60101ULL);
+    const auto s3 = make_random_vec(3 * kRows, 60103ULL);
+    const auto s16 = make_random_vec(16 * kRows, 60116ULL);
+
+    for (auto t : {q4::GGMLType::IQ3_S, q4::GGMLType::IQ4_XS}) {
+        const auto Wg = make_random_matrix(t, kRows, kCols, 61000ULL + static_cast<uint64_t>(t), 0.04f);
+        const auto Wu = make_random_matrix(t, kRows, kCols, 62000ULL + static_cast<uint64_t>(t), 0.04f);
+        const auto Wd = make_random_matrix(t, kCols, kRows, 63000ULL + static_cast<uint64_t>(t), 0.04f);
+
+        const double weight_bytes_single = static_cast<double>(kRows) * q4::row_bytes(t, kCols);
+        const double expert_bytes = 3.0 * weight_bytes_single;
+        std::vector<float> y(static_cast<size_t>(16) * kCols, 0.0f);
+
+        // Warmup
+        for (int w = 0; w < 20; ++w) {
+            q4::cpu::gemv_dual_f32(t, Wg.data(), t, Wu.data(), kRows, kCols, x1.data(), y.data(), &pool);
+            q4::cpu::gemv_f32(t, Wd.data(), kCols, kRows, s1.data(), y.data(), &pool);
+        }
+
+        auto bench_gemv = [&](int n_tok, const float* X, const float* S, int mode) {
+            // mode: 0 = VNNI, 1 = AVX2, 2 = AVX-512F FP32
+            double best_ms = 1e9;
+            for (int rep = 0; rep < 3; ++rep) {
+                const auto t0 = std::chrono::steady_clock::now();
+                for (int it = 0; it < kIters; ++it) {
+                    if (mode == 1) {
+                        if (n_tok == 1) {
+                            q4::cpu::gemv_dual_f32_avx2(t, Wg.data(), t, Wu.data(), kRows, kCols, X, y.data(), &pool);
+                            q4::cpu::gemv_f32_avx2(t, Wd.data(), kCols, kRows, S, y.data(), &pool);
+                        } else {
+                            q4::cpu::gemm_dual_f32_avx2(t, Wg.data(), t, Wu.data(), kRows, kCols, X, n_tok, y.data(), &pool);
+                            q4::cpu::gemm_f32_avx2(t, Wd.data(), kCols, kRows, S, n_tok, y.data(), &pool);
+                        }
+                    } else if (mode == 2) {
+                        q4::cpu::gemm_dual_f32_fp32(t, Wg.data(), t, Wu.data(), kRows, kCols, X, n_tok, y.data(), &pool);
+                        q4::cpu::gemm_f32_fp32(t, Wd.data(), kCols, kRows, S, n_tok, y.data(), &pool);
+                    } else {
+                        if (n_tok == 1) {
+                            q4::cpu::gemv_dual_f32(t, Wg.data(), t, Wu.data(), kRows, kCols, X, y.data(), &pool);
+                            q4::cpu::gemv_f32(t, Wd.data(), kCols, kRows, S, y.data(), &pool);
+                        } else {
+                            q4::cpu::gemm_dual_f32(t, Wg.data(), t, Wu.data(), kRows, kCols, X, n_tok, y.data(), &pool);
+                            q4::cpu::gemm_f32(t, Wd.data(), kCols, kRows, S, n_tok, y.data(), &pool);
+                        }
+                    }
+                }
+                const auto t1 = std::chrono::steady_clock::now();
+                best_ms = std::min(best_ms, std::chrono::duration<double, std::milli>(t1 - t0).count() / kIters);
+            }
+            return best_ms;
+        };
+
+        const double ms_avx2_1 = bench_gemv(1, x1.data(), s1.data(), 1);
+        const double ms_fp32_1 = bench_gemv(1, x1.data(), s1.data(), 2);
+        const double ms_fp32_3 = bench_gemv(3, x3.data(), s3.data(), 2);
+        const double ms_fp32_16 = bench_gemv(16, x16.data(), s16.data(), 2);
+        const double ms_1 = bench_gemv(1, x1.data(), s1.data(), 0);
+        const double ms_3 = bench_gemv(3, x3.data(), s3.data(), 0);
+        const double ms_16 = bench_gemv(16, x16.data(), s16.data(), 0);
+        const double gbps_1 = (expert_bytes / 1e9) / (ms_1 / 1e3);
+        const double gbps_3_eff = (3.0 * expert_bytes / 1e9) / (ms_3 / 1e3);
+        const double gbps_16_eff = (16.0 * expert_bytes / 1e9) / (ms_16 / 1e3);
+        const double speedup_3 = (3.0 * ms_1) / ms_3;
+        const double speedup_16 = (16.0 * ms_1) / ms_16;
+
+        const char* tname = (t == q4::GGMLType::IQ3_S) ? "IQ3_S" : "IQ4_XS";
+        std::printf("  [BENCH %s 512x2048 expert] AVX2 M=1: %.3f ms | FP32-AVX512F M=1/3/16: %.3f / %.3f / %.3f ms | "
+                    "VNNI M=1: %.3f ms/exp (%.2f GB/s, %.2fx vs AVX2) | "
+                    "M=3: %.3f ms/3tok (%.2f eff GB/s, %.2fx/tok) | "
+                    "M=16: %.3f ms/16tok (%.2f eff GB/s, %.2fx/tok)\n",
+                    tname, ms_avx2_1, ms_fp32_1, ms_fp32_3, ms_fp32_16,
+                    ms_1, gbps_1, ms_avx2_1 / ms_1,
+                    ms_3, gbps_3_eff, speedup_3, ms_16, gbps_16_eff, speedup_16);
+        Q4_EXPECT_TRUE(ms_1 > 0.0 && ms_3 > 0.0 && ms_16 > 0.0);
+    }
 }
 
 int main() {
