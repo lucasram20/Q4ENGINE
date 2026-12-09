@@ -35,37 +35,38 @@ Status require_pos_f32(const GGUFReader& r, const std::string& key, float& out) 
     return Status::ok();
 }
 
-Status require_tensor_1d(const GGUFReader& r, const std::string& name, uint64_t d0) {
+Status require_tensor_shape(const GGUFReader& r, const std::string& name, uint32_t n_dims,
+                           const uint64_t* expected_dims, const char* err_tag) {
     const TensorDesc* t = r.find_tensor(name);
     if (t == nullptr) {
         return Status::error("Missing required tensor: " + name);
     }
-    if (t->n_dims != 1 || t->dims[0] != d0) {
-        return Status::error("Unexpected 1D tensor shape for: " + name);
+    if (block_size(t->type) == 0 || type_size(t->type) == 0) {
+        return Status::error("Unsupported GGMLType on tensor: " + name);
+    }
+    if (t->n_dims != n_dims) {
+        return Status::error(std::string("Unexpected ") + err_tag + " tensor shape for: " + name);
+    }
+    for (uint32_t d = 0; d < n_dims; ++d) {
+        if (t->dims[d] != expected_dims[d]) {
+            return Status::error(std::string("Unexpected ") + err_tag + " tensor shape for: " + name);
+        }
     }
     return Status::ok();
+}
+
+Status require_tensor_1d(const GGUFReader& r, const std::string& name, uint64_t d0) {
+    return require_tensor_shape(r, name, 1, &d0, "1D");
 }
 
 Status require_tensor_2d(const GGUFReader& r, const std::string& name, uint64_t d0, uint64_t d1) {
-    const TensorDesc* t = r.find_tensor(name);
-    if (t == nullptr) {
-        return Status::error("Missing required tensor: " + name);
-    }
-    if (t->n_dims != 2 || t->dims[0] != d0 || t->dims[1] != d1) {
-        return Status::error("Unexpected 2D tensor shape for: " + name);
-    }
-    return Status::ok();
+    const uint64_t dims[2] = {d0, d1};
+    return require_tensor_shape(r, name, 2, dims, "2D");
 }
 
 Status require_tensor_3d(const GGUFReader& r, const std::string& name, uint64_t d0, uint64_t d1, uint64_t d2) {
-    const TensorDesc* t = r.find_tensor(name);
-    if (t == nullptr) {
-        return Status::error("Missing required tensor: " + name);
-    }
-    if (t->n_dims != 3 || t->dims[0] != d0 || t->dims[1] != d1 || t->dims[2] != d2) {
-        return Status::error("Unexpected 3D tensor shape for: " + name);
-    }
-    return Status::ok();
+    const uint64_t dims[3] = {d0, d1, d2};
+    return require_tensor_shape(r, name, 3, dims, "3D");
 }
 
 Status validate_block_common(const GGUFReader& r, const Qwen4Config& c, int layer) {
@@ -296,9 +297,10 @@ Status parse_qwen4_config(const GGUFReader& reader, Qwen4Config& out) {
         max_ple_end = std::max(max_ple_end, out.ple_off[h] + out.ple_voc[h]);
     }
 
-    // Global tensors
+    // Global tensors (accept any valid quant type, e.g. Q8_0, Q6_K, Q5_K, Q4_K, Q4_0)
     const TensorDesc* tok_emb = reader.find_tensor("token_embd.weight");
-    if (tok_emb == nullptr || tok_emb->n_dims != 2 || tok_emb->dims[0] != static_cast<uint64_t>(out.dim) ||
+    if (tok_emb == nullptr || block_size(tok_emb->type) == 0 || type_size(tok_emb->type) == 0 ||
+        tok_emb->n_dims != 2 || tok_emb->dims[0] != static_cast<uint64_t>(out.dim) ||
         tok_emb->dims[1] > static_cast<uint64_t>((std::numeric_limits<int>::max)())) {
         return Status::error("Missing or invalid token_embd.weight");
     }
@@ -317,7 +319,14 @@ Status parse_qwen4_config(const GGUFReader& reader, Qwen4Config& out) {
     if (!(st = require_tensor_2d(reader, "output_hc_up.weight", static_cast<uint64_t>(out.hc_lr), hd))) return st;
 
     const TensorDesc* ple_emb = reader.find_tensor("per_layer_token_embd.weight");
-    if (ple_emb == nullptr || ple_emb->n_dims != 2 ||
+    if (ple_emb == nullptr) {
+        if (reader.get_i64("split.count", 1) > 1) {
+            return Status::error("Missing per_layer_token_embd.weight (unmerged split GGUF shard; merge shards before loading)");
+        }
+        return Status::error("Missing or invalid per_layer_token_embd.weight");
+    }
+    if (block_size(ple_emb->type) == 0 || type_size(ple_emb->type) == 0 ||
+        ple_emb->n_dims != 2 ||
         ple_emb->dims[0] != static_cast<uint64_t>(out.ple_dim) ||
         ple_emb->dims[1] < max_ple_end) {
         return Status::error("Missing or invalid per_layer_token_embd.weight");

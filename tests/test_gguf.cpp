@@ -133,38 +133,45 @@ void build_synthetic_qwen4(const std::filesystem::path& path,
                            const std::string& arch = "qwen4exp",
                            const std::string& omit_tensor = "",
                            bool corrupt_embd_dim = false,
-                           bool with_mtp = true) {
+                           bool with_mtp = true,
+                           bool ad_iq2_xs_types = false,
+                           uint16_t split_count = 0) {
     // Minimal 4-layer qwen4exp layout: 3 recurrent (0,1,2), 1 attention (3), optional 1 MTP (4), ple_layer=1
     const uint32_t nextn = with_mtp ? 1u : 0u;
     const uint32_t block_count = 4u + nextn;
-    const uint64_t dim = 32;
+    const uint64_t dim = ad_iq2_xs_types ? 256 : 32;
     const uint64_t hc = 4;
-    const uint64_t hc_lr = 32;
+    const uint64_t hc_lr = ad_iq2_xs_types ? 256 : 32;
     const uint64_t n_head = 4;
     const uint64_t n_kv = 2;
-    const uint64_t head_dim = 32;
+    const uint64_t head_dim = ad_iq2_xs_types ? 256 : 32;
     const uint64_t n_rot = 16;
     const uint64_t n_exp = 4;
     const uint64_t n_exp_used = 2;
-    const uint64_t ff_exp = 32;
-    const uint64_t ff_shexp = 32;
+    const uint64_t ff_exp = ad_iq2_xs_types ? 256 : 32;
+    const uint64_t ff_shexp = ad_iq2_xs_types ? 256 : 32;
     const uint64_t ssm_conv_k = 4;
-    const uint64_t ssm_d = 32;
+    const uint64_t ssm_d = ad_iq2_xs_types ? 64 : 32;
     const uint64_t ssm_kh = 2;
     const uint64_t ssm_vh = 4;
-    const uint64_t ssm_inner = ssm_vh * ssm_d; // 128
+    const uint64_t ssm_inner = ssm_vh * ssm_d; // 128 or 256
     const uint64_t idx_heads = 2;
     const uint64_t idx_dim = 32;
     const uint64_t ple_dim = 32;
     const uint64_t ple_rows = 32;
     const uint64_t vocab = 64;
 
+    const q4::GGMLType t_embd = ad_iq2_xs_types ? q4::GGMLType::Q4_0 : q4::GGMLType::Q8_0;
+    const q4::GGMLType t_head = ad_iq2_xs_types ? q4::GGMLType::Q6_K : q4::GGMLType::Q8_0;
+    const q4::GGMLType t_hc   = ad_iq2_xs_types ? q4::GGMLType::Q5_K : q4::GGMLType::Q8_0;
+    const q4::GGMLType t_dense = ad_iq2_xs_types ? q4::GGMLType::Q6_K : q4::GGMLType::Q8_0;
+
     std::vector<SyntheticTensorSpec> specs = {
-        {"token_embd.weight", {corrupt_embd_dim ? 64ULL : dim, vocab}, q4::GGMLType::Q8_0},
-        {"output.weight", {dim, vocab}, q4::GGMLType::Q8_0},
+        {"token_embd.weight", {corrupt_embd_dim ? 64ULL : dim, vocab}, t_embd},
+        {"output.weight", {dim, vocab}, t_head},
         {"output_hc_norm.weight", {hc * dim}, q4::GGMLType::F32},
-        {"output_hc_down.weight", {hc * dim, hc_lr}, q4::GGMLType::Q8_0},
-        {"output_hc_up.weight", {hc_lr, hc * dim}, q4::GGMLType::Q8_0},
+        {"output_hc_down.weight", {hc * dim, hc_lr}, t_head},
+        {"output_hc_up.weight", {hc_lr, hc * dim}, t_head},
         {"per_layer_token_embd.weight", {ple_dim, ple_rows}, q4::GGMLType::Q4_0},
     };
 
@@ -176,35 +183,52 @@ void build_synthetic_qwen4(const std::filesystem::path& path,
     }
     for (uint32_t l = 0; l < block_count; ++l) {
         const std::string p = "blk." + std::to_string(l) + ".";
+        const bool is_mtp = (with_mtp && l == block_count - 1);
+        const q4::GGMLType l_hc = (ad_iq2_xs_types && is_mtp) ? q4::GGMLType::Q4_K : t_hc;
+        const q4::GGMLType l_dense = (ad_iq2_xs_types && is_mtp) ? q4::GGMLType::Q4_K : t_dense;
+        q4::GGMLType l_gate_up = q4::GGMLType::Q4_0;
+        q4::GGMLType l_down = q4::GGMLType::Q4_0;
+        if (ad_iq2_xs_types) {
+            if (is_mtp) {
+                l_gate_up = q4::GGMLType::Q4_K;
+                l_down = q4::GGMLType::Q4_K;
+            } else if (l == 0) {
+                l_gate_up = q4::GGMLType::IQ2_S;
+                l_down = q4::GGMLType::IQ3_XXS;
+            } else {
+                l_gate_up = q4::GGMLType::IQ2_XS;
+                l_down = q4::GGMLType::IQ2_S;
+            }
+        }
         specs.push_back({p + "hc_attn_norm.weight", {hc * dim}, q4::GGMLType::F32});
-        specs.push_back({p + "hc_attn_down_inject.weight", {hc * dim, hc_lr + hc}, q4::GGMLType::Q8_0});
-        specs.push_back({p + "hc_attn_up.weight", {hc_lr, hc * dim}, q4::GGMLType::Q8_0});
+        specs.push_back({p + "hc_attn_down_inject.weight", {hc * dim, hc_lr + hc}, l_hc});
+        specs.push_back({p + "hc_attn_up.weight", {hc_lr, hc * dim}, l_hc});
         specs.push_back({p + "hc_ffn_norm.weight", {hc * dim}, q4::GGMLType::F32});
-        specs.push_back({p + "hc_ffn_down_inject.weight", {hc * dim, hc_lr + hc}, q4::GGMLType::Q8_0});
-        specs.push_back({p + "hc_ffn_up.weight", {hc_lr, hc * dim}, q4::GGMLType::Q8_0});
+        specs.push_back({p + "hc_ffn_down_inject.weight", {hc * dim, hc_lr + hc}, l_hc});
+        specs.push_back({p + "hc_ffn_up.weight", {hc_lr, hc * dim}, l_hc});
         specs.push_back({p + "ffn_gate_inp.weight", {dim, n_exp}, q4::GGMLType::F32});
-        specs.push_back({p + "ffn_gate_exps.weight", {dim, ff_exp, n_exp}, q4::GGMLType::Q4_0});
-        specs.push_back({p + "ffn_up_exps.weight", {dim, ff_exp, n_exp}, q4::GGMLType::Q4_0});
-        specs.push_back({p + "ffn_down_exps.weight", {ff_exp, dim, n_exp}, q4::GGMLType::Q4_0});
+        specs.push_back({p + "ffn_gate_exps.weight", {dim, ff_exp, n_exp}, l_gate_up});
+        specs.push_back({p + "ffn_up_exps.weight", {dim, ff_exp, n_exp}, l_gate_up});
+        specs.push_back({p + "ffn_down_exps.weight", {ff_exp, dim, n_exp}, l_down});
         specs.push_back({p + "ffn_gate_inp_shexp.weight", {dim}, q4::GGMLType::F32});
-        specs.push_back({p + "ffn_gate_shexp.weight", {dim, ff_shexp}, q4::GGMLType::Q8_0});
-        specs.push_back({p + "ffn_up_shexp.weight", {dim, ff_shexp}, q4::GGMLType::Q8_0});
-        specs.push_back({p + "ffn_down_shexp.weight", {ff_shexp, dim}, q4::GGMLType::Q8_0});
+        specs.push_back({p + "ffn_gate_shexp.weight", {dim, ff_shexp}, l_dense});
+        specs.push_back({p + "ffn_up_shexp.weight", {dim, ff_shexp}, l_dense});
+        specs.push_back({p + "ffn_down_shexp.weight", {ff_shexp, dim}, l_dense});
 
         if (recurrent[l]) {
             const uint64_t qk_dim = 2 * ssm_kh * ssm_d;
-            specs.push_back({p + "attn_qkv_gate.weight", {dim, qk_dim + 2 * ssm_inner}, q4::GGMLType::Q8_0});
-            specs.push_back({p + "ssm_beta_alpha.weight", {dim, 2 * ssm_vh}, q4::GGMLType::Q8_0});
+            specs.push_back({p + "attn_qkv_gate.weight", {dim, qk_dim + 2 * ssm_inner}, l_dense});
+            specs.push_back({p + "ssm_beta_alpha.weight", {dim, 2 * ssm_vh}, l_dense});
             specs.push_back({p + "ssm_conv1d.weight", {ssm_conv_k, qk_dim + ssm_inner}, q4::GGMLType::F32});
             specs.push_back({p + "ssm_a", {ssm_vh}, q4::GGMLType::F32});
             specs.push_back({p + "ssm_dt.bias", {ssm_vh}, q4::GGMLType::F32});
             specs.push_back({p + "ssm_norm.weight", {ssm_d}, q4::GGMLType::F32});
-            specs.push_back({p + "ssm_out.weight", {ssm_inner, dim}, q4::GGMLType::Q8_0});
+            specs.push_back({p + "ssm_out.weight", {ssm_inner, dim}, l_dense});
         } else {
-            specs.push_back({p + "attn_q.weight", {dim, 2 * n_head * head_dim}, q4::GGMLType::Q8_0});
-            specs.push_back({p + "attn_k.weight", {dim, n_kv * head_dim}, q4::GGMLType::Q8_0});
-            specs.push_back({p + "attn_v.weight", {dim, n_kv * head_dim}, q4::GGMLType::Q8_0});
-            specs.push_back({p + "attn_output.weight", {n_head * head_dim, dim}, q4::GGMLType::Q8_0});
+            specs.push_back({p + "attn_q.weight", {dim, 2 * n_head * head_dim}, l_dense});
+            specs.push_back({p + "attn_k.weight", {dim, n_kv * head_dim}, l_dense});
+            specs.push_back({p + "attn_v.weight", {dim, n_kv * head_dim}, l_dense});
+            specs.push_back({p + "attn_output.weight", {n_head * head_dim, dim}, l_dense});
             specs.push_back({p + "attn_q_norm.weight", {head_dim}, q4::GGMLType::F32});
             specs.push_back({p + "attn_k_norm.weight", {head_dim}, q4::GGMLType::F32});
             specs.push_back({p + "indexer.q_proj.weight", {dim, idx_heads * idx_dim}, q4::GGMLType::BF16});
@@ -214,20 +238,20 @@ void build_synthetic_qwen4(const std::filesystem::path& path,
         }
 
         if (l == 1) {
-            specs.push_back({p + "ple_key.weight", {dim, hc * dim}, q4::GGMLType::Q8_0});
-            specs.push_back({p + "ple_value.weight", {dim, dim}, q4::GGMLType::Q8_0});
+            specs.push_back({p + "ple_key.weight", {dim, hc * dim}, l_dense});
+            specs.push_back({p + "ple_value.weight", {dim, dim}, l_dense});
             specs.push_back({p + "ple_conv1d.weight", {4, hc * dim}, q4::GGMLType::BF16});
             specs.push_back({p + "ple_norm_key.weight", {hc * dim}, q4::GGMLType::F32});
             specs.push_back({p + "ple_norm_query.weight", {hc * dim}, q4::GGMLType::F32});
             specs.push_back({p + "ple_norm_conv.weight", {hc * dim}, q4::GGMLType::F32});
         }
-        if (with_mtp && l == block_count - 1) {
-            specs.push_back({p + "nextn.eh_proj.weight", {2 * dim, dim}, q4::GGMLType::Q8_0});
+        if (is_mtp) {
+            specs.push_back({p + "nextn.eh_proj.weight", {2 * dim, dim}, l_dense});
             specs.push_back({p + "nextn.enorm.weight", {dim}, q4::GGMLType::F32});
             specs.push_back({p + "nextn.hnorm.weight", {hc * dim}, q4::GGMLType::F32});
             specs.push_back({p + "nextn.hc_head_norm.weight", {hc * dim}, q4::GGMLType::F32});
-            specs.push_back({p + "nextn.hc_head_down.weight", {hc * dim, hc_lr}, q4::GGMLType::Q8_0});
-            specs.push_back({p + "nextn.hc_head_up.weight", {hc_lr, hc * dim}, q4::GGMLType::Q8_0});
+            specs.push_back({p + "nextn.hc_head_down.weight", {hc * dim, hc_lr}, l_dense});
+            specs.push_back({p + "nextn.hc_head_up.weight", {hc_lr, hc * dim}, l_dense});
         }
     }
 
@@ -246,8 +270,9 @@ void build_synthetic_qwen4(const std::filesystem::path& path,
     std::vector<std::string> tokens(vocab);
     for (size_t i = 0; i < vocab; ++i) tokens[i] = "t" + std::to_string(i);
 
+    const uint64_t n_kvs = 40ULL + (split_count > 0 ? 1ULL : 0ULL);
     GgufBuilder b;
-    b.write_header(3, specs.size(), 40);
+    b.write_header(3, specs.size(), n_kvs);
     b.write_kv_str("general.architecture", arch);
     b.write_kv_u32("qwen4exp.block_count", block_count);
     b.write_kv_u32("qwen4exp.context_length", 4096);
@@ -288,6 +313,9 @@ void build_synthetic_qwen4(const std::filesystem::path& path,
     b.write_kv_u64_array("qwen4exp.ple.head_offsets", ple_off);
     b.write_kv_u64_array("qwen4exp.ple.head_vocab_sizes", ple_voc);
     b.write_kv_str_array("tokenizer.ggml.tokens", tokens);
+    if (split_count > 0) {
+        b.write_kv_u16("split.count", split_count);
+    }
 
     // Put all tensors at rel_offset = 0 with payload sized to max tensor size (valid overlap in synthetic test)
     // Wait: better yet, place sequentially so offsets are distinct and valid!
@@ -605,6 +633,114 @@ Q4_TEST(parse_live_ad_iq3_s_if_present) {
     const auto* ple_conv = r.find_tensor("blk.1.ple_conv1d.weight");
     Q4_EXPECT_TRUE(ple_conv != nullptr);
     Q4_EXPECT_EQ(ple_conv->type, q4::GGMLType::BF16);
+}
+
+Q4_TEST(synthetic_v12_quant_types_and_ad_iq2_xs_config) {
+    // Verify GGUFReader accepts all 5 new quant types (Q5_K, Q6_K, IQ2_XS, IQ3_XXS, IQ2_S)
+    {
+        TempFileGuard tf(L"q4_v12_types_ok.gguf");
+        GgufBuilder b;
+        b.write_header(3, 5, 0);
+        b.write_tensor_info("t_q5k",    {256, 2}, static_cast<uint32_t>(q4::GGMLType::Q5_K),    0);
+        b.write_tensor_info("t_q6k",    {512, 1}, static_cast<uint32_t>(q4::GGMLType::Q6_K),    352);
+        b.write_tensor_info("t_iq2xs",  {512, 1}, static_cast<uint32_t>(q4::GGMLType::IQ2_XS),  800);
+        b.write_tensor_info("t_iq3xxs", {256, 2}, static_cast<uint32_t>(q4::GGMLType::IQ3_XXS), 960);
+        b.write_tensor_info("t_iq2s",   {256, 3}, static_cast<uint32_t>(q4::GGMLType::IQ2_S),   1184);
+        b.pad_to(32);
+        b.append_zeroes(1184 + 246);
+        b.write_to_file(tf.path);
+
+        q4::GGUFReader r;
+        Q4_EXPECT_TRUE(r.open(tf.path.wstring()).is_ok());
+        Q4_EXPECT_EQ(r.find_tensor("t_q5k")->n_bytes, 352ULL);
+        Q4_EXPECT_EQ(r.find_tensor("t_q6k")->n_bytes, 420ULL);
+        Q4_EXPECT_EQ(r.find_tensor("t_iq2xs")->n_bytes, 148ULL);
+        Q4_EXPECT_EQ(r.find_tensor("t_iq3xxs")->n_bytes, 196ULL);
+        Q4_EXPECT_EQ(r.find_tensor("t_iq2s")->n_bytes, 246ULL);
+    }
+
+    // Verify unaligned dims[0] is rejected for each new 256-elem quant type
+    for (q4::GGMLType qt : {q4::GGMLType::Q5_K, q4::GGMLType::Q6_K,
+                            q4::GGMLType::IQ2_XS, q4::GGMLType::IQ3_XXS, q4::GGMLType::IQ2_S}) {
+        TempFileGuard tf(L"q4_v12_unaligned.gguf");
+        GgufBuilder b;
+        b.write_header(3, 1, 0);
+        b.write_tensor_info("bad", {128, 1}, static_cast<uint32_t>(qt), 0);
+        b.pad_to(32);
+        b.append_zeroes(256);
+        b.write_to_file(tf.path);
+        q4::GGUFReader r;
+        Q4_EXPECT_TRUE(!r.open(tf.path.wstring()).is_ok());
+    }
+
+    // Verify full synthetic AD-IQ2_XS layout passes parse_qwen4_config
+    {
+        TempFileGuard tf(L"q4_v12_ad_iq2_xs_synth.gguf");
+        build_synthetic_qwen4(tf.path, "qwen4exp", "", false, true, true);
+        q4::GGUFReader r;
+        Q4_EXPECT_TRUE(r.open(tf.path.wstring()).is_ok());
+        q4::Qwen4Config cfg;
+        auto st = q4::parse_qwen4_config(r, cfg);
+        Q4_EXPECT_TRUE(st.is_ok());
+        Q4_EXPECT_EQ(cfg.dim, 256);
+        Q4_EXPECT_TRUE(cfg.has_mtp);
+        Q4_EXPECT_EQ(r.find_tensor("token_embd.weight")->type, q4::GGMLType::Q4_0);
+        Q4_EXPECT_EQ(r.find_tensor("output.weight")->type, q4::GGMLType::Q6_K);
+        Q4_EXPECT_EQ(r.find_tensor("blk.0.hc_attn_down_inject.weight")->type, q4::GGMLType::Q5_K);
+        Q4_EXPECT_EQ(r.find_tensor("blk.0.ffn_gate_exps.weight")->type, q4::GGMLType::IQ2_S);
+        Q4_EXPECT_EQ(r.find_tensor("blk.0.ffn_down_exps.weight")->type, q4::GGMLType::IQ3_XXS);
+        Q4_EXPECT_EQ(r.find_tensor("blk.1.ffn_gate_exps.weight")->type, q4::GGMLType::IQ2_XS);
+        Q4_EXPECT_EQ(r.find_tensor("blk.4.nextn.eh_proj.weight")->type, q4::GGMLType::Q4_K);
+    }
+
+    // Verify unmerged split shard missing per_layer_token_embd.weight returns clear error
+    {
+        TempFileGuard tf(L"q4_v12_split_shard.gguf");
+        build_synthetic_qwen4(tf.path, "qwen4exp", "per_layer_token_embd.weight", false, true, true, 2);
+        q4::GGUFReader r;
+        Q4_EXPECT_TRUE(r.open(tf.path.wstring()).is_ok());
+        q4::Qwen4Config cfg;
+        auto st = q4::parse_qwen4_config(r, cfg);
+        Q4_EXPECT_TRUE(!st.is_ok());
+        Q4_EXPECT_TRUE(st.message().find("split GGUF shard") != std::string::npos);
+    }
+}
+
+Q4_TEST(parse_live_ad_iq2_xs_if_present) {
+    const std::wstring p = L"G:\\Qwen4-35B\\models\\Qwen4-35B-A3B-Uncensored-AD-IQ2_XS.gguf";
+    if (!std::filesystem::exists(p)) {
+        std::printf("  [SKIP] Live AD-IQ2_XS GGUF not found\n");
+        return;
+    }
+
+    q4::GGUFReader r;
+    auto st = r.open(p);
+    Q4_EXPECT_TRUE(st.is_ok());
+    Q4_EXPECT_TRUE(r.file_size() > 24000000000ULL);
+    Q4_EXPECT_EQ(r.tensors().size(), size_t{912});
+    Q4_EXPECT_EQ(r.get_str("general.architecture"), std::string("qwen4exp"));
+
+    q4::Qwen4Config cfg;
+    st = q4::parse_qwen4_config(r, cfg);
+    Q4_EXPECT_TRUE(st.is_ok());
+    Q4_EXPECT_EQ(cfg.n_layers, 40);
+    Q4_EXPECT_TRUE(cfg.has_mtp);
+    Q4_EXPECT_EQ(cfg.dim, 2048);
+    Q4_EXPECT_EQ(cfg.vocab_size, 248320);
+
+    Q4_EXPECT_EQ(r.find_tensor("token_embd.weight")->type, q4::GGMLType::Q4_0);
+    Q4_EXPECT_EQ(r.find_tensor("output.weight")->type, q4::GGMLType::Q6_K);
+    Q4_EXPECT_EQ(r.find_tensor("output.weight")->n_bytes, 417177600ULL);
+    Q4_EXPECT_EQ(r.find_tensor("blk.0.hc_attn_down_inject.weight")->type, q4::GGMLType::Q5_K);
+    Q4_EXPECT_EQ(r.find_tensor("blk.0.ffn_gate_exps.weight")->type, q4::GGMLType::IQ2_S);
+    Q4_EXPECT_EQ(r.find_tensor("blk.0.ffn_down_exps.weight")->type, q4::GGMLType::IQ3_XXS);
+    Q4_EXPECT_EQ(r.find_tensor("blk.3.ffn_gate_exps.weight")->type, q4::GGMLType::IQ2_XS);
+    Q4_EXPECT_EQ(r.find_tensor("blk.3.ffn_down_exps.weight")->type, q4::GGMLType::IQ2_S);
+    Q4_EXPECT_EQ(r.find_tensor("blk.40.nextn.eh_proj.weight")->type, q4::GGMLType::Q4_K);
+    const auto* ple = r.find_tensor("per_layer_token_embd.weight");
+    Q4_EXPECT_TRUE(ple != nullptr);
+    Q4_EXPECT_EQ(ple->type, q4::GGMLType::Q4_0);
+    Q4_EXPECT_EQ(ple->n_bytes, 11520258048ULL);
 }
 
 int main() { return q4test::run_all(); }
