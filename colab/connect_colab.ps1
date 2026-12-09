@@ -12,8 +12,11 @@
 [CmdletBinding()]
 param(
     [string]$Session = "q4-basalt",
+    [ValidateSet("G4", "H100", "A100", "L4")]
+    [string]$Gpu = "G4",
     [ValidateSet("nvfp4", "mxfp8")]
     [string]$Pack = "nvfp4",
+    [string]$GgufQuant = "auto",
     [int]$MaxContext = 1048576,
     [int]$Port = 8080,
     [string]$Domain = "",
@@ -70,7 +73,7 @@ $scriptDir = Split-Path -Parent $MyInvocation.MyCommand.Path
 $setupScript = Join-Path $scriptDir "setup_basalt.sh"
 
 if (-not $TunnelOnly) {
-    Write-Host "==> Ensuring Colab G4 (RTX PRO 6000 Blackwell 96 GB) session '$Session'..." -ForegroundColor Cyan
+    Write-Host "==> Ensuring Colab $Gpu session '$Session'..." -ForegroundColor Cyan
     $prevEap = $ErrorActionPreference
     $ErrorActionPreference = "Continue"
     & $colabBin status -s $Session *> $null
@@ -78,7 +81,7 @@ if (-not $TunnelOnly) {
     $ErrorActionPreference = $prevEap
 
     if ($statusCode -ne 0) {
-        & $colabBin new -s $Session --gpu G4
+        & $colabBin new -s $Session --gpu $Gpu
         if ($LASTEXITCODE -ne 0) {
             exit $LASTEXITCODE
         }
@@ -117,7 +120,9 @@ if (-not $TunnelOnly) {
         $tmpEnv = Join-Path $env:TEMP ("q4_basalt_env_" + [Guid]::NewGuid().ToString("N") + ".env")
         try {
             $envContent = @(
+                "ENGINE_MODE=auto"
                 "PACK_FORMAT=$Pack"
+                "GGUF_QUANT=$GgufQuant"
                 "MAX_CONTEXT=$MaxContext"
                 "BASALT_PORT=$Port"
                 "CUSTOM_DOMAIN=$Domain"
@@ -131,10 +136,10 @@ if (-not $TunnelOnly) {
             Remove-Item -Force -ErrorAction SilentlyContinue $tmpEnv
         }
         Write-Host "==> Launching Basalt + permanent Cloudflare Named Tunnel on Colab G4 (logs: /content/basalt.log)..." -ForegroundColor Cyan
-        $remoteCmd = "chmod 600 /content/.basalt.env && sed -i 's/\r$//' /content/setup_basalt.sh && chmod +x /content/setup_basalt.sh && pkill -f '[b]asalt serve' 2>/dev/null || true; pkill -f '[c]loudflared tunnel' 2>/dev/null || true; nohup bash -c 'set -a; source /content/.basalt.env; rm -f /content/.basalt.env; set +a; exec /content/setup_basalt.sh' > /content/basalt.log 2>&1 < /dev/null &"
+        $remoteCmd = "chmod 600 /content/.basalt.env && sed -i 's/\r$//' /content/setup_basalt.sh && chmod +x /content/setup_basalt.sh && pkill -f '[b]asalt serve' 2>/dev/null || true; pkill -f '[l]lama-server' 2>/dev/null || true; pkill -f '[c]loudflared tunnel' 2>/dev/null || true; nohup bash -c 'set -a; source /content/.basalt.env; rm -f /content/.basalt.env; set +a; exec /content/setup_basalt.sh' > /content/basalt.log 2>&1 < /dev/null &"
     } else {
-        Write-Host "==> Launching Basalt setup & server on Colab G4 (logs: /content/basalt.log)..." -ForegroundColor Cyan
-        $remoteCmd = "sed -i 's/\r$//' /content/setup_basalt.sh && chmod +x /content/setup_basalt.sh && pkill -f '[b]asalt serve' 2>/dev/null || true; nohup env PACK_FORMAT=$Pack MAX_CONTEXT=$MaxContext BASALT_PORT=$Port /content/setup_basalt.sh > /content/basalt.log 2>&1 < /dev/null &"
+        Write-Host "==> Launching Q4ENGINE auto-engine setup & server on Colab $Gpu (logs: /content/basalt.log)..." -ForegroundColor Cyan
+        $remoteCmd = "sed -i 's/\r$//' /content/setup_basalt.sh && chmod +x /content/setup_basalt.sh && pkill -f '[b]asalt serve' 2>/dev/null || true; pkill -f '[l]lama-server' 2>/dev/null || true; nohup env ENGINE_MODE=auto PACK_FORMAT=$Pack GGUF_QUANT=$GgufQuant MAX_CONTEXT=$MaxContext BASALT_PORT=$Port /content/setup_basalt.sh > /content/basalt.log 2>&1 < /dev/null &"
     }
     & $colabBin ssh -s $Session -- $remoteCmd
     if ($LASTEXITCODE -ne 0) {

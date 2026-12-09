@@ -24,13 +24,12 @@ Verified directly from `AtomicChat/Qwen4-35B-A3B-Uncensored-GGUF` (`config.json`
 
 **Critical Basalt hardware requirement:** `jesdga95/basalt` is built specifically for **NVIDIA Blackwell (`sm_120` / `sm_121`)**. On Google Colab, **G4 (NVIDIA RTX PRO 6000 Blackwell, 96 GB VRAM)** is the exact GPU built for Basalt:
 
-| Colab GPU | Architecture | VRAM | Basalt Compatible? | Approx. Burn Rate | ~Hours on 2,000 CCUs | Recommended Pack |
+| Colab GPU | Architecture | VRAM | Auto-Selected Engine | Approx. Burn Rate | ~Hours on 2,500 CCUs | Auto-Selected Quant & Context |
 | --- | --- | --- | --- | --- | --- | --- |
-| **G4 — RTX PRO 6000** *(Best)* | **Blackwell (`sm_120`)** | **96 GB GDDR7** | **Yes (Native)** | ~6.4–10.0 CCU/hr | **~200–310 hrs** | `NVFP4` (~34.4 GB) or `MXFP8` (~61.9 GB) — **100% in VRAM!** |
-| **H100** | Hopper (`sm_90`) | 80 GB HBM3 | No (not Blackwell) | ~14.0–18.0 CCU/hr | ~110–140 hrs | Requires vLLM/SGLang instead of Basalt |
-| **A100** | Ampere (`sm_80`) | 80 GB HBM2e | No (not Blackwell) | ~6.8–8.9 CCU/hr | ~225–290 hrs | Requires vLLM/SGLang instead of Basalt |
-| **L4** | Ada (`sm_89`) | 24 GB GDDR6 | No (not Blackwell) | ~1.5–2.1 CCU/hr | ~950–1,300 hrs | Budget fallback with llama.cpp |
-| **T4** | Turing (`sm_75`) | 16 GB GDDR6 | No (not Blackwell) | ~1.0–1.6 CCU/hr | ~1,250–2,000 hrs | Too small for full Qwen4-35B |
+| **G4 — RTX PRO 6000** *(Best)* | **Blackwell (`sm_120`)** | **96 GB GDDR7** | **Basalt** (native) | ~6.4–10.0 CCU/hr | **~250–390 hrs** | `NVFP4` (~34.4 GB) or `MXFP8` (~61.9 GB) + DFlash 2 + **1M ctx** |
+| **H100** | Hopper (`sm_90`) | 80 GB HBM3 | **`llama-server` (CUDA 12.8)** | ~14.0–20.0 CCU/hr | ~125–175 hrs | **`Q8_0`** (38.2 GB in VRAM + 21.8 GB PLE in RAM) + Vision + **1M ctx** |
+| **A100 (40 GB)** | Ampere (`sm_80`) | 40 GB HBM2e | **`llama-server` (CUDA 12.8)** | ~9.6–12.0 CCU/hr | ~210–260 hrs | **`AD-Q4_K_M`** (24.5 GB in VRAM + 14.1 GB PLE in RAM) + Vision + **512K–1M ctx** |
+| **L4** *(Budget)* | Ada (`sm_89`) | 24 GB GDDR6 | **`llama-server` (CUDA 12.8)** | ~2.0–4.8 CCU/hr | ~520–1,250 hrs | **`AD-IQ3_S`** (19.6 GB in VRAM + 11.5 GB PLE in RAM) + **262K ctx** |
 
 ### NVFP4 vs. MXFP8 Pack Choices on G4 (96 GB)
 
