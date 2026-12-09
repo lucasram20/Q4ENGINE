@@ -1,0 +1,58 @@
+#pragma once
+
+#include "core/status.h"
+
+#include <cstdint>
+#include <string>
+
+namespace q4 {
+
+enum class RunMode {
+    Help,
+    OneShot,
+    Interactive,
+    Bench,
+    Server
+};
+
+struct CliOptions {
+    RunMode mode = RunMode::Help;
+
+    std::string model_path = "models\\Qwen4-35B-A3B-Uncensored-AD-IQ3_S.gguf";
+    int ctx = 16384;
+    size_t ram_budget_mb = 0;
+    size_t vram_reserve_mb = 256;
+    int threads = 8;
+
+    bool enable_mtp = true;
+    int draft_k = 2;
+
+    float temp = 0.6f;
+    bool temp_explicit = false;
+    int top_k = 20;
+    float top_p = 0.95f;
+    float min_p = 0.0f;
+    float repeat_penalty = 1.0f;
+    float presence_penalty = 0.0f;
+    uint64_t seed = 42;
+    int max_tokens = 1024;
+    bool enable_thinking = true;
+
+    std::string prompt;
+    int bench_prompt_len = 512;
+    int bench_gen_len = 128;
+
+    std::string host = "127.0.0.1";
+    uint16_t port = 8080;
+};
+
+/// Prints command-line usage and options to stdout.
+void print_cli_usage(const char* argv0);
+
+/// Parses command-line flags into CliOptions; returns error status on invalid input.
+Status parse_cli_args(int argc, char** argv, CliOptions& out);
+
+/// Executes the selected RunMode (Help, OneShot, Interactive, Bench, Server).
+int run_cli(const CliOptions& opts);
+
+} // namespace q4
